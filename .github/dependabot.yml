@@ -7,6 +7,11 @@ updates:
     # Also indirect dependencies: the whole lockfile stays current, security fixes included.
     allow:
       - dependency-type: all
+    # This has to be the version that axum uses: the bridge recognises axum's errors by its type. When an axum update
+    # moves to another version, the tests fail until this follows by hand.
+    ignore:
+      - dependency-name: tungstenite
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       cargo-minor-and-patch:
         update-types: [minor, patch]
