@@ -1,0 +1,7 @@
+/target
+/.direnv/
+/result
+/result-*
+node_modules/
+/client/dist/
+.env

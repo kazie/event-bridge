@@ -1,0 +1,7 @@
+# Flag `format!("{e} {}", x)` mixes too, not only all-positional calls.
+allow-mixed-uninlined-format-args = false
+allow-unwrap-in-tests = true
+# Proper names, not code. ".." keeps the defaults.
+doc-valid-idents = ["WebSockets", ".."]
+# The only one-letter names allowed (min_ident_chars): loop counters and a count.
+allowed-idents-below-min-chars = ["i", "j", "n"]

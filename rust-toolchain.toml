@@ -1,0 +1,5 @@
+[toolchain]
+channel = "stable"
+# Without the documentation (700 MiB), but with std's source, for rust-analyzer.
+profile = "minimal"
+components = ["rustfmt", "clippy", "rust-src"]
