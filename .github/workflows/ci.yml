@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Required by the ruleset on master, by this name. What merges is deployed the same night, so this also tests the
+  # image itself.
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      # The tools come from flake.nix, as on a developer's machine.
+      - uses: cachix/install-nix-action@v32
+      - run: nix develop --command just check
+      - run: nix develop --command just image-check

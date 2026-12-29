@@ -1,0 +1,59 @@
+name: Release the client
+
+# Apps install the client from a git tag. pnpm doesn't build packages from git unless the app allows it, so the tag
+# holds the built package itself, not this repository's files. To release: change the version in client/package.json.
+on:
+  push:
+    branches: [master]
+    paths: [client/package.json]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        run: |
+          tag="v$(jq -r .version client/package.json)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ -n "$(git ls-remote origin "refs/tags/$tag")" ]; then
+            echo "$tag is already released"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.version.outputs.new
+        uses: pnpm/action-setup@v6
+        with:
+          package_json_file: client/package.json
+      - if: steps.version.outputs.new
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - if: steps.version.outputs.new
+        working-directory: client
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+          pnpm pack --pack-destination "$RUNNER_TEMP"
+      - if: steps.version.outputs.new
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          tar -xzf "$RUNNER_TEMP"/*.tgz -C "$RUNNER_TEMP"
+          package="$RUNNER_TEMP/package"
+          # With scripts in it, pnpm could take it for a package that has yet to be built.
+          jq 'del(.scripts, .devDependencies, .packageManager)' client/package.json > "$package/package.json"
+          # A commit of its own, on no branch, with only the package in it.
+          export GIT_INDEX_FILE="$RUNNER_TEMP/index"
+          git --work-tree="$package" add --all
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          commit=$(git commit-tree "$(git write-tree)" -m "Client $TAG, built from $GITHUB_SHA")
+          git push origin "$commit:refs/tags/$TAG"

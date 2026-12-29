@@ -1,0 +1,47 @@
+# event-bridge as a systemd *user* service running the container with Podman.
+#
+# Install:
+#   just image
+#   mkdir -p ~/.config/event-bridge ~/.config/systemd/user
+#   cp deploy/systemd/event-bridge.env.example ~/.config/event-bridge/event-bridge.env   # then edit it
+#   cp deploy/systemd/event-bridge.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now event-bridge
+#   loginctl enable-linger "$USER"    # start at boot without logging in
+#
+# Logs: journalctl --user -u event-bridge -f
+
+[Unit]
+Description=event-bridge WebSocket pub/sub bridge
+
+[Service]
+EnvironmentFile=%h/.config/event-bridge/event-bridge.env
+SyslogIdentifier=event-bridge
+ExecStartPre=-/usr/bin/podman rm --force --ignore event-bridge
+# The port is published on loopback only: the reverse proxy on this host is the way in.
+# The root filesystem is read-only and stays so (no tmpfs either): the bridge writes no files.
+# --log-driver none: the log already reaches the journal through this unit's stderr.
+# --health-on-failure kill: after 3 failed checks the container dies and systemd restarts it.
+ExecStart=/usr/bin/podman run --rm --name event-bridge \
+  --read-only --read-only-tmpfs=false \
+  --cap-drop all \
+  --security-opt no-new-privileges \
+  --memory 1g \
+  --log-driver none \
+  --publish 127.0.0.1:${EVENT_BRIDGE_HOST_PORT}:8080 \
+  --env RUST_LOG \
+  --health-cmd '["/event-bridge", "health"]' \
+  --health-interval 30s \
+  --health-timeout 5s \
+  --health-retries 3 \
+  --health-start-period 5s \
+  --health-on-failure kill \
+  ${EVENT_BRIDGE_IMAGE}
+ExecStop=/usr/bin/podman stop --ignore --time 10 event-bridge
+Restart=always
+RestartSec=2
+TimeoutStartSec=60
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target

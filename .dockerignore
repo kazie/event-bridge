@@ -1,0 +1,5 @@
+# Only what the image is built from, so that nothing else makes it compile again.
+*
+!Cargo.toml
+!Cargo.lock
+!src/
