@@ -11,14 +11,21 @@ import type {
 } from './types.ts'
 
 /** Messages kept while disconnected. Beyond that the oldest are dropped. */
-const MAX_QUEUED = 100
+const MAX_KEPT = 100
+
+/**
+ * What to do with a frame that can't be sent now. `keep` it for the next connection, `drop` it, or `repeat` it: then
+ * `connected` or the room does it again by itself.
+ */
+type Otherwise = 'keep' | 'drop' | 'repeat'
 
 /** What a client of the bridge does, however its frames get there. */
 export abstract class BaseClient implements Bridge {
   private readonly handlers = new Map<string, Callbacks<[data: unknown, seq: number]>>()
   private readonly rooms = new Map<string, ClientRoom>()
   private readonly statusListeners = new Callbacks<[ConnectionStatus]>()
-  private queue: string[] = []
+  /** What waits for a connection, or for a sign that the one we have works. */
+  private queue: { text: string; isKept: boolean }[] = []
   protected constructor(public status: ConnectionStatus) {}
 
   /** Returns whether there was a connection to send it over. */
@@ -28,10 +35,16 @@ export abstract class BaseClient implements Bridge {
   protected abstract isAwake(): boolean
   /** Calls `then` when everything that the bridge has for us by now has arrived, unless the connection is lost first. */
   protected abstract catchUp(then: () => void): void
+  /** Whether nothing speaks against the connection, as far as we know. */
+  protected isTrusted(): boolean {
+    return this.isAwake()
+  }
   abstract now(): number
   abstract readonly clockError: number
 
   close(): void {
+    // The connection may well work, even if we aren't sure.
+    this.sendQueue()
     for (const room of this.rooms.values()) room.leave()
     this.queue = []
     this.disconnect()
@@ -53,7 +66,10 @@ export abstract class BaseClient implements Bridge {
   }
 
   publish(topic: string, data: unknown, options: PublishOptions = {}): boolean {
-    return this.send({ op: 'publish', topic, data, echo: options.echo }, !options.volatile)
+    return this.send(
+      { op: 'publish', topic, data, echo: options.echo },
+      options.volatile ? 'drop' : 'keep',
+    )
   }
 
   join(topic: string, member: { id: string; info?: unknown }): Room {
@@ -80,18 +96,21 @@ export abstract class BaseClient implements Bridge {
   }
 
   /**
-   * Returns whether the frame was sent now. If not, `keep` asks to send it later. Subscriptions and rooms need no
-   * keeping: `connected` catches up on them.
+   * Returns whether the frame was sent now. On a connection that may be dead, a message waits until we know. What comes
+   * after it waits too, to stay in order, except for what we would rather `drop`.
    */
-  private send(frame: ClientFrame, keep = false): boolean {
+  private send(frame: ClientFrame, otherwise: Otherwise = 'repeat'): boolean {
     if (this.status === 'closed') return false
     // JSON right away: the caller may change the data before it is delivered.
     const text = JSON.stringify(frame)
-    if (this.transmit(text)) return true
-    if (keep) {
-      this.queue.push(text)
-      if (this.queue.length > MAX_QUEUED) this.queue.shift()
-    }
+    const isKept = otherwise === 'keep'
+    const hasToWait =
+      this.status === 'open' &&
+      otherwise !== 'drop' &&
+      (this.queue.length > 0 || (isKept && !this.isTrusted()))
+    if (!hasToWait && this.transmit(text)) return true
+    if (hasToWait || isKept) this.queue.push({ text, isKept })
+    if (this.status !== 'open' && this.queue.length > MAX_KEPT) this.queue.shift()
     return false
   }
 
@@ -99,12 +118,17 @@ export abstract class BaseClient implements Bridge {
   protected connected(): void {
     for (const topic of this.handlers.keys()) this.send({ op: 'subscribe', topic })
     for (const room of this.rooms.values()) room.join()
-    for (const text of this.queue) this.transmit(text)
-    this.queue = []
+    this.sendQueue()
     this.setStatus('open')
   }
 
+  /** Sends what waits, as far as there is a connection. */
+  protected sendQueue(): void {
+    while (this.queue[0] && this.transmit(this.queue[0].text)) this.queue.shift()
+  }
+
   protected disconnected(): void {
+    this.queue = this.queue.filter(({ isKept }) => isKept).slice(-MAX_KEPT)
     this.setStatus('connecting')
   }
 

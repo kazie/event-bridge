@@ -4,7 +4,10 @@ export type ConnectionStatus = 'connecting' | 'open' | 'closed'
 export interface PublishOptions {
   /** With `echo: false`, our own subscription to the topic does not receive the message. */
   echo?: boolean
-  /** Drop the message while disconnected instead of sending it later: for what goes stale, like heartbeats. */
+  /**
+   * Now or never, for what goes stale: drop the message while disconnected instead of sending it later. When the page
+   * or the network has just come back, it is sent at once, over a connection that may be dead.
+   */
   volatile?: boolean
 }
 

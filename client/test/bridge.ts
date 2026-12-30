@@ -2,7 +2,7 @@ import { type ChildProcess, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { type AddressInfo, connect, createServer, type Server, type Socket } from 'node:net'
 import { fileURLToPath } from 'node:url'
-import { vi } from 'vitest'
+import { expect, vi } from 'vitest'
 import type { Bridge, Room } from '../src/index.ts'
 
 const REPOSITORY = fileURLToPath(new URL('../..', import.meta.url))
@@ -59,16 +59,18 @@ export class TestBridge {
   }
 }
 
-/** A network between a client and the bridge that can lose everything without telling either. */
+/** A network between a client and the bridge that can be down, or lose everything without telling either. */
 export class TestNetwork {
   private readonly sockets: Socket[] = []
   private readonly lose: (() => void)[] = []
+  private isDown = false
 
   private constructor(private readonly server: Server) {}
 
   static async create(bridge: TestBridge): Promise<TestNetwork> {
     const network = new TestNetwork(createServer())
     network.server.on('connection', (near) => {
+      if (network.isDown) return near.destroy()
       const far = connect(bridge.port, '127.0.0.1')
       // Only the connections there are now: new ones work.
       let isLost = false
@@ -97,9 +99,19 @@ export class TestNetwork {
     for (const lose of this.lose) lose()
   }
 
+  /** Every connection is lost, and there are no new ones until `goUp()`. */
+  goDown(): void {
+    this.isDown = true
+    for (const socket of this.sockets) socket.destroy()
+  }
+
+  goUp(): void {
+    this.isDown = false
+  }
+
   close(): void {
     this.server.close()
-    for (const socket of this.sockets) socket.destroy()
+    this.goDown()
   }
 }
 
@@ -139,6 +151,10 @@ export async function opened(bridge: Bridge): Promise<void> {
       resolve()
     })
   })
+}
+
+export async function lost(bridge: Bridge): Promise<void> {
+  await vi.waitFor(() => expect(bridge.status).toBe('connecting'), { timeout: 3000 })
 }
 
 /** Returns once the bridge has handled everything this client sent, and the client everything sent to it by then. */

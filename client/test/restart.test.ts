@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type Bridge, BridgeClient } from '../src/index.ts'
 import { MemoryHub } from '../src/memory.ts'
-import { entered, settled, TestBridge, uniqueTopic } from './bridge.ts'
+import { entered, lost, settled, TestBridge, uniqueTopic } from './bridge.ts'
 
 // Rooms when the bridge restarts, on both. These need a bridge of their own, so they can't use one at `BRIDGE_URL`.
 
@@ -54,9 +54,6 @@ describe.skipIf(process.env.BRIDGE_URL).each<[string, Setup]>([
     await bridge.stop()
     vi.restoreAllMocks()
   })
-
-  const lost = (client: Bridge) =>
-    vi.waitFor(() => expect(client.status).toBe('connecting'), { timeout: 3000 })
 
   it('waits for the bridge, keeps rooms over a restart, and sends what was kept', async () => {
     const topic = uniqueTopic()
@@ -122,6 +119,23 @@ describe.skipIf(process.env.BRIDGE_URL).each<[string, Setup]>([
   })
 })
 
+it('MemoryHub leaves a client disconnected over a restart', async () => {
+  const hub = new MemoryHub()
+  const client = hub.createClient()
+  hub.disconnect(client)
+  hub.disconnect(client)
+  hub.stop()
+  hub.start()
+  expect(client.status).toBe('connecting')
+  hub.stop()
+  hub.reconnect(client)
+  expect(client.status).toBe('connecting')
+  hub.start()
+  expect(client.status).toBe('open')
+  client.close()
+  expect(() => hub.disconnect(client)).toThrow('no client of this hub')
+})
+
 it('MemoryHub has a client sleep, as BridgeClient notices it', async () => {
   const hub = new MemoryHub()
   const [client, other] = [hub.createClient(), hub.createClient()]
@@ -136,12 +150,15 @@ it('MemoryHub has a client sleep, as BridgeClient notices it', async () => {
   room.onMessage((data) => seen.push(data))
   room.expect(['other'], 50)
 
+  const heard: unknown[] = []
   hub.sleep(client)
   hub.sleep(client)
   // The wait is over, but they may be back, and are.
   await new Promise((resolve) => setTimeout(resolve, 100))
   others = other.join('t', { id: 'other' })
-  other.publish('t', 'missed')
+  others.onMessage((data) => heard.push(data))
+  others.send('missed')
+  expect(room.send('kept', { echo: false })).toBe(false)
   room.setState('ours')
   await settled(other)
   expect(seen).toEqual([[false, null, 1, 0]])
@@ -155,6 +172,8 @@ it('MemoryHub has a client sleep, as BridgeClient notices it', async () => {
     [true, null, 2, 0],
     [true, 'ours', 2, 0],
   ])
+
+  expect(heard).toEqual(['missed', 'kept'])
 
   // All at once: it still hears first what the other did.
   others.setState('theirs')

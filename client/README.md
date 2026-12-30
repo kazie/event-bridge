@@ -5,7 +5,7 @@ itself and then subscribes again, using [partysocket](https://github.com/cloudfl
 It depends on no framework.
 
 ```bash
-pnpm add github:kazie/event-bridge#v1.3.0
+pnpm add github:kazie/event-bridge#v1.4.0
 ```
 
 ```ts
@@ -27,7 +27,9 @@ bridge.close()
 ```
 
 - `publish` returns whether the message was sent now. While disconnected, up to 100 messages are kept (the oldest go
-  first) and sent after reconnecting, except `volatile` ones.
+  first) and sent after reconnecting. When the page or the network has just come back, they wait too, until the bridge
+  has answered, and what you send after them waits behind them. `volatile` ones never wait: they are sent at once if
+  there seems to be a connection, and dropped if not.
 - The bridge hangs up on a message over its size limit, 1 MiB by default. That also loses what was sent right after it,
   and leaves a warning in the console.
 - `data` arrives as `unknown`: anyone can publish to a topic, so check it before use.
@@ -35,7 +37,7 @@ bridge.close()
 - When a phone changes networks or wakes up, the connection may be dead without the browser noticing. The client asks the
   bridge for a sign of life every 15 seconds, and when the page or the network comes back. Without one within 20 seconds,
   or 5 after coming back, it makes a new connection. The next gets twice as long, for when the network is only slow. What
-  was published in between is lost, although `publish` returned `true`.
+  was published over the dead one is lost, although `publish` returned `true`.
 - The bridge takes the same signs from us: a page in a room that has been frozen for two minutes, as browsers do with
   hidden ones, is disconnected, and comes back when it runs again.
 - `seq` starts over when the bridge restarts, which always means a reconnect.
@@ -141,6 +143,9 @@ const player = hub.createClient() // gets what the host publishes
 
 hub.stop() // as when the bridge restarts: everyone is `connecting`, and only rooms' states are kept
 hub.start()
+
+hub.disconnect(player) // as when only that one loses its connection: the others see it leave 5 seconds later
+hub.reconnect(player)
 
 hub.sleep(player) // as when that page sleeps: not `ready`, and nothing arrives, but its overdue timers run
 hub.wake(player) // what has happened meanwhile arrives, and then it is `ready`

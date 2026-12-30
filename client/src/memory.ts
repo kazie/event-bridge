@@ -11,6 +11,9 @@ import type { Bridge, Member } from './types.ts'
 
 type PublishFrame = Extract<ClientFrame, { op: 'publish' }>
 
+/** How long the bridge waits for a member whose connection is lost before it tells the others, in ms. */
+const REJOIN_TIME = 5000
+
 /** The hub's side of a connection: its subscriptions, and how to reach the client. */
 class Connection {
   readonly topics = new Set<string>()
@@ -51,7 +54,7 @@ export class MemoryHub {
       },
     )
     this.clients.add(client)
-    if (this.isRunning) this.connect(client)
+    this.connect(client)
     return client
   }
 
@@ -76,6 +79,28 @@ export class MemoryHub {
   }
 
   /**
+   * As when this client alone loses its connection: it is `connecting` until `reconnect()`. The others see it leave its
+   * rooms 5 seconds later, if it isn't back by then.
+   */
+  disconnect(client: Bridge): void {
+    const known = this.find(client)
+    known.isOffline = true
+    const connection = known.lose()
+    if (!connection) return
+    this.connections.delete(connection)
+    setTimeout(() => {
+      for (const topic of connection.topics) this.leave(topic, connection)
+    }, REJOIN_TIME)
+  }
+
+  reconnect(client: Bridge): void {
+    const known = this.find(client)
+    if (!known.isOffline) return
+    known.isOffline = false
+    this.connect(known)
+  }
+
+  /**
    * As when this client's page or device sleeps: its rooms aren't `ready`, and nothing arrives until `wake()`. Its timers
    * still run, as overdue ones do before anything else after sleep.
    */
@@ -94,6 +119,7 @@ export class MemoryHub {
   }
 
   private connect(client: MemoryClient): void {
+    if (!this.isRunning || client.isOffline) return
     const connection = new Connection(client)
     this.connections.add(connection)
     client.connect(connection)
@@ -173,6 +199,8 @@ export class MemoryHub {
 }
 
 class MemoryClient extends BaseClient {
+  /** `MemoryHub.disconnect` has cut it off. */
+  isOffline = false
   private connection?: Connection
   /** Until we are awake again. While we sleep, `missed` is what has arrived since. */
   private nap?: { missed?: ServerFrame[] }
@@ -196,11 +224,14 @@ class MemoryClient extends BaseClient {
     this.connected()
   }
 
-  lose(): void {
+  /** Returns the connection that it had. */
+  lose(): Connection | undefined {
+    const { connection } = this
     this.connection = undefined
     this.nap = undefined
     this.pings = []
     this.disconnected()
+    return connection
   }
 
   sleep(): void {
@@ -220,6 +251,7 @@ class MemoryClient extends BaseClient {
     this.catchUp(() => {
       if (this.nap !== nap) return
       this.nap = undefined
+      this.sendQueue()
       this.awake()
     })
   }

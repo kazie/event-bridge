@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BridgeClient, type ConnectionStatus } from '../src/index.ts'
-import { opened, settled, stubPage, TestBridge, uniqueTopic } from './bridge.ts'
+import { lost, opened, settled, stubPage, TestBridge, uniqueTopic } from './bridge.ts'
 
 // These stop and start a bridge of their own, so they can't use one at `BRIDGE_URL`.
 describe.skipIf(process.env.BRIDGE_URL)('reconnecting', () => {
@@ -39,7 +39,7 @@ describe.skipIf(process.env.BRIDGE_URL)('reconnecting', () => {
     await settled(client)
 
     await bridge.stop()
-    await vi.waitFor(() => expect(client.status).toBe('connecting'))
+    await lost(client)
     expect(client.publish(topic, 'kept')).toBe(false)
     expect(client.publish(topic, 'stale', { volatile: true })).toBe(false)
     await bridge.start()
@@ -85,7 +85,7 @@ describe.skipIf(process.env.BRIDGE_URL)('reconnecting', () => {
     await opened(client)
     client.publish(uniqueTopic(), 'x'.repeat(1024 * 1024))
     // The bridge can't read past the large message, so it takes a second to hang up.
-    await vi.waitFor(() => expect(client.status).toBe('connecting'), 3000)
+    await lost(client)
     await settled(client)
     expect(warn.mock.calls).toEqual([
       ['[event-bridge] connection closed: message too large (1009)'],
@@ -108,7 +108,7 @@ describe.skipIf(process.env.BRIDGE_URL)('reconnecting', () => {
     client = new BridgeClient(bridge.url)
     await opened(client)
     await bridge.stop()
-    await vi.waitFor(() => expect(client.status).toBe('connecting'))
+    await lost(client)
     await bridge.start()
 
     page.dispatchEvent(new Event(event))
