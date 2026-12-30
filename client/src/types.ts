@@ -71,6 +71,7 @@ export interface Room {
    * up. Returns a function that removes the listener.
    */
   onStateRefused(listener: () => void): () => void
+  /** Drops a state that is still kept because the room isn't `ready`. */
   leave(): void
 }
 

@@ -33,8 +33,8 @@ const FIRST_PINGS = 5
 export class BridgeClient extends BaseClient {
   private socket: ReconnectingWebSocket
   private readonly clock = new Clock()
-  /** When the pings were sent that haven't been answered yet. The answers come in the same order. */
-  private pings: number[] = []
+  /** The pings that haven't been answered yet, with what to do then. The answers come in the same order. */
+  private pings: { askedAt: number; then?: () => void }[] = []
   private pingsToGo = 0
   private pingTimer?: ReturnType<typeof setInterval>
   private answerTimer?: ReturnType<typeof setTimeout>
@@ -167,9 +167,13 @@ export class BridgeClient extends BaseClient {
     this.ping(WAKE_UP_TIMEOUT)
   }
 
-  private ping(timeout = this.answerTimeout): void {
+  protected catchUp(then: () => void): void {
+    this.ping(this.answerTimeout, then)
+  }
+
+  private ping(timeout = this.answerTimeout, then?: () => void): void {
     if (!this.transmit('{"op":"ping","regular":true}')) return
-    this.pings.push(deviceTime())
+    this.pings.push({ askedAt: deviceTime(), then })
     this.pingsToGo--
     this.waitForAnswer(timeout)
   }
@@ -183,14 +187,17 @@ export class BridgeClient extends BaseClient {
   }
 
   private answered(time: number): void {
-    const askedAt = this.pings.shift()
-    if (askedAt !== undefined) this.clock.measure(askedAt, time)
+    const ping = this.pings.shift()
+    if (!ping) return
+    this.clock.measure(ping.askedAt, time)
     if (this.pingsToGo > 0) this.ping()
     // By the time of a regular ping, what was sent first has come through.
     else if (this.pingsToGo < 0) this.answerTimeout = ANSWER_TIMEOUT
-    if (this.staleAnswers === undefined || this.staleAnswers-- > 0) return
-    this.staleAnswers = undefined
-    this.awake()
+    if (this.staleAnswers !== undefined && this.staleAnswers-- <= 0) {
+      this.staleAnswers = undefined
+      this.awake()
+    }
+    ping.then?.()
   }
 
   private stopPinging(): void {

@@ -8,6 +8,7 @@ export interface RoomClient {
   send(frame: ClientFrame): boolean
   publish(topic: string, data: unknown, options?: PublishOptions): boolean
   isAwake(): boolean
+  catchUp(then: () => void): void
   forget(): void
 }
 
@@ -41,6 +42,7 @@ export class ClientRoom implements Room {
   private readonly refusedListeners = new Callbacks<[]>()
   private readonly absence = new Absence(
     () => this.ready,
+    (then) => this.client.catchUp(then),
     () => this.changed(),
   )
   /** The state the bridge last told us, as JSON: `state` itself may be changed by those who read it. */
@@ -87,9 +89,9 @@ export class ClientRoom implements Room {
 
   setState(state: unknown): void {
     const data = state ?? null
-    if (this.ready) this.sendState(data)
     // JSON right away: the caller may change it before it is sent.
-    else this.waiting = JSON.stringify(data)
+    this.waiting = this.ready ? undefined : JSON.stringify(data)
+    if (this.ready) this.sendState(data)
   }
 
   private sendState(data: unknown): void {
@@ -98,7 +100,7 @@ export class ClientRoom implements Room {
   }
 
   /** Sends the newest state set while not ready, unless the room has that one. */
-  private catchUp(): void {
+  private sendWaiting(): void {
     const newest = this.waiting
     this.waiting = undefined
     if (newest !== undefined && newest !== this.confirmed) this.sendState(JSON.parse(newest))
@@ -147,7 +149,7 @@ export class ClientRoom implements Room {
 
   awake(): void {
     if (!this.hasEntered) return
-    this.catchUp()
+    this.sendWaiting()
     this.changed()
   }
 
@@ -174,13 +176,14 @@ export class ClientRoom implements Room {
       if (!frame.state) {
         return this.messageHandlers.call([frame.data, frame.seq], () => this.hasLeft)
       }
+      const before = this.confirmed
       this.state = frame.data
       this.confirmed = JSON.stringify(frame.data)
       // Ours have arrived up to this one, if it is one of them.
       const arrived = this.sent.indexOf(this.confirmed) + 1
       this.sent.splice(0, arrived)
       // Set in place of a state that is no longer there.
-      if (arrived === 0) this.waiting = undefined
+      if (arrived === 0 && this.confirmed !== before) this.waiting = undefined
     } else if (frame.op === 'member') {
       const { id, info } = frame
       const known = this.members.find((member) => member.id === id)
@@ -209,7 +212,7 @@ export class ClientRoom implements Room {
       this.waiting = onlyOurs ? (this.waiting ?? this.sent.at(-1)) : undefined
       this.sent = []
       // This may be how things were before we slept. Then `awake` does it.
-      if (this.ready) this.catchUp()
+      if (this.ready) this.sendWaiting()
     }
     this.changed()
   }

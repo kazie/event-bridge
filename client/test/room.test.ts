@@ -15,6 +15,7 @@ const client = {
   },
   publish: () => false,
   isAwake: () => isAwake,
+  catchUp() {},
   forget() {},
 }
 
@@ -147,6 +148,7 @@ describe('after sleep', () => {
 
   it.each([
     ['nobody has set another', () => {}, [{ round: 2 }]],
+    ['someone else has set the same as before', () => arrive({ round: 0 }), [{ round: 2 }]],
     ['one of ours arrives late', () => arrive({ round: 1 }), [{ round: 2 }]],
     ['someone else has set another', () => arrive({ round: 9 }), []],
     ['the room has it already', () => (arrive({ round: 1 }), arrive({ round: 2 })), []],
@@ -164,6 +166,16 @@ describe('after sleep', () => {
     sleep()
     wake()
     expect(states).toEqual(sent)
+  })
+
+  it('does not send it after a newer one', () => {
+    sleep()
+    room.setState({ round: 1 })
+    // Another room of this client is told first, and its listener sets the state here.
+    isAwake = true
+    room.setState({ round: 2 })
+    room.awake()
+    expect(states).toEqual([{ round: 2 }])
   })
 
   it('sends it after all if the connection turned out to be dead', () => {

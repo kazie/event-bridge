@@ -126,7 +126,7 @@ it('MemoryHub has a client sleep, as BridgeClient notices it', async () => {
   const hub = new MemoryHub()
   const [client, other] = [hub.createClient(), hub.createClient()]
   const room = client.join('t', { id: 'one' })
-  const others = other.join('t', { id: 'other' })
+  let others = other.join('t', { id: 'other' })
   await settled(other)
   others.leave()
   await settled(other)
@@ -140,7 +140,7 @@ it('MemoryHub has a client sleep, as BridgeClient notices it', async () => {
   hub.sleep(client)
   // The wait is over, but they may be back, and are.
   await new Promise((resolve) => setTimeout(resolve, 100))
-  other.join('t', { id: 'other' })
+  others = other.join('t', { id: 'other' })
   other.publish('t', 'missed')
   room.setState('ours')
   await settled(other)
@@ -155,6 +155,17 @@ it('MemoryHub has a client sleep, as BridgeClient notices it', async () => {
     [true, null, 2, 0],
     [true, 'ours', 2, 0],
   ])
+
+  // All at once: it still hears first what the other did.
+  others.setState('theirs')
+  hub.sleep(client)
+  room.setState('ours again')
+  hub.wake(client)
+  expect(room.ready).toBe(false)
+  hub.sleep(client)
+  hub.wake(client)
+  await settled(client)
+  expect([room.ready, room.state, room.pending]).toEqual([true, 'theirs', false])
 
   hub.sleep(client)
   hub.stop()

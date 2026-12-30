@@ -19,6 +19,8 @@ export abstract class BaseClient implements Bridge {
   protected abstract disconnect(): void
   /** Whether nothing can have passed us by in our sleep. */
   protected abstract isAwake(): boolean
+  /** Calls `then` when everything that the bridge has for us by now has arrived, unless the connection is lost first. */
+  protected abstract catchUp(then: () => void): void
   abstract now(): number
   abstract readonly clockError: number
 
@@ -57,6 +59,7 @@ export abstract class BaseClient implements Bridge {
       send: (frame) => this.send(frame),
       publish: (...message) => this.publish(...message),
       isAwake: () => this.isAwake(),
+      catchUp: (then) => this.catchUp(then),
       forget: () => this.rooms.delete(topic),
     }
     const room = new ClientRoom(topic, toMember(member.id, member.info), client)

@@ -83,7 +83,7 @@ export class MemoryHub {
     this.find(client).sleep()
   }
 
-  /** What has happened meanwhile arrives, and then its rooms are `ready` again. */
+  /** What has happened meanwhile arrives, and then its rooms are `ready` again: a moment later, as with a real bridge. */
   wake(client: Bridge): void {
     this.find(client).wake()
   }
@@ -174,8 +174,10 @@ export class MemoryHub {
 
 class MemoryClient extends BaseClient {
   private connection?: Connection
-  /** While we sleep: what has arrived since. */
-  private missed?: ServerFrame[]
+  /** Until we are awake again. While we sleep, `missed` is what has arrived since. */
+  private nap?: { missed?: ServerFrame[] }
+  /** What to do when the pings that we have sent are answered. */
+  private pings: (() => void)[] = []
   readonly clockError = 0
 
   constructor(
@@ -196,39 +198,55 @@ class MemoryClient extends BaseClient {
 
   lose(): void {
     this.connection = undefined
-    this.missed = undefined
+    this.nap = undefined
+    this.pings = []
     this.disconnected()
   }
 
   sleep(): void {
-    if (!this.connection || this.missed) return
-    this.missed = []
+    if (!this.connection || this.nap?.missed) return
+    this.nap = { missed: [] }
     this.asleep()
   }
 
   wake(): void {
-    const { connection } = this
+    const { connection, nap } = this
+    if (!nap?.missed) return
+    const { missed } = nap
+    nap.missed = undefined
     // One's listener may have us closed.
-    for (const frame of this.missed ?? []) if (this.connection === connection) this.receive(frame)
-    if (!this.missed) return
-    this.missed = undefined
-    this.awake()
+    for (const frame of missed) this.deliver(connection, frame)
+    // More may be on its way already.
+    this.catchUp(() => {
+      if (this.nap !== nap) return
+      this.nap = undefined
+      this.awake()
+    })
   }
 
   protected isAwake(): boolean {
-    return !this.missed
+    return !this.nap
+  }
+
+  protected catchUp(then: () => void): void {
+    if (this.transmit('{"op":"ping"}')) this.pings.push(then)
+  }
+
+  protected override receive(frame: ServerFrame): void {
+    if (frame.op === 'pong') this.pings.shift()?.()
+    else super.receive(frame)
   }
 
   protected disconnect(): void {
     this.forget(this.connection)
     this.connection = undefined
-    this.missed = undefined
+    this.nap = undefined
   }
 
   /** Not what was still on its way over a connection that is gone. */
-  deliver(connection: Connection, frame: ServerFrame): void {
-    if (this.connection !== connection) return
-    if (this.missed) this.missed.push(frame)
+  deliver(connection: Connection | undefined, frame: ServerFrame): void {
+    if (!connection || this.connection !== connection) return
+    if (this.nap?.missed) this.nap.missed.push(frame)
     else this.receive(frame)
   }
 

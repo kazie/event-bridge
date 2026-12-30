@@ -115,6 +115,26 @@ describe('a page that slept', () => {
     expect([room.ready, socket.states]).toEqual([true, ['ours']])
   })
 
+  it('asks before it says that someone is gone, however short the sleep', async () => {
+    const room = join()
+    const gone: string[][] = []
+    room.onChange(() => gone.push([...room.gone]))
+    room.expect(['ada', 'bob'], 29_000)
+    await vi.advanceTimersByTimeAsync(28_000)
+    page.visibilityState = 'hidden'
+    // Too short to tell from a page that is only hidden, but the wait is overdue.
+    sleep(50_000)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(gone).toEqual([])
+    socket.deliver({ op: 'member', topic: 't', id: 'ada', info: null })
+    expect(gone).toEqual([[]])
+    // To the ping of 15 seconds before, and to ours.
+    socket.deliver(pong)
+    expect(room.gone.size).toBe(0)
+    socket.deliver(pong)
+    expect(gone).toEqual([[], ['bob']])
+  })
+
   it('gives up on the connection 5 seconds after the last message', async () => {
     join()
     sleep(60_000)
@@ -191,7 +211,11 @@ describe('waiting for members', () => {
     vi.useFakeTimers()
     onGone.mockClear()
     isReady = true
-    absence = new Absence(() => isReady, onGone)
+    absence = new Absence(
+      () => isReady,
+      (then) => then(),
+      onGone,
+    )
   })
   afterEach(() => void vi.useRealTimers())
 

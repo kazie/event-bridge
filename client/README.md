@@ -5,7 +5,7 @@ itself and then subscribes again, using [partysocket](https://github.com/cloudfl
 It depends on no framework.
 
 ```bash
-pnpm add github:kazie/event-bridge#v1.2.0
+pnpm add github:kazie/event-bridge#v1.2.1
 ```
 
 ```ts
@@ -86,6 +86,8 @@ room.leave()
 - **After sleep** a page still believes what it knew before, and its timers are overdue. So `ready` is false from the
   first moment until the bridge has answered. Look at it in timers of your own that decide something for everyone. Sleep
   that is too short to tell from a slow page goes unnoticed: up to 20 seconds, or 75 in a hidden page.
+- **Before you `leave()`** after setting a state, such as one that hands the host's role on, look whether the room is `ready`.
+  If it isn't, the state is dropped with the room: someone else may have set a newer one that we don't know of yet.
 - **`leave()`** reaches the others a moment later. A host that makes everyone in `members` a player could add us again
   because of a message that we sent just before. If so, call `setInfo(null)` first, and have it look at `info`.
 - `state`, `info` and `data` are `unknown`: anyone can join a room, so check them before use. The state is also stored on

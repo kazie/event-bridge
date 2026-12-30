@@ -18,6 +18,7 @@ export class Absence {
 
   constructor(
     private readonly isReady: () => boolean,
+    private readonly catchUp: (then: () => void) => void,
     private readonly onGone: () => void,
   ) {}
 
@@ -48,15 +49,15 @@ export class Absence {
 
   /** One timer for all of them, so that the game hears of them once: after a restart that can be many. */
   private wait(ids: Set<string>): void {
-    const timer = setTimeout(
-      () => {
-        // Overdue after we slept: they may be back.
-        if (!this.isReady()) return this.wait(ids)
-        this.gone = new Set([...this.gone, ...ids])
-        this.onGone()
-      },
-      Math.min(this.patience, MAX_PATIENCE),
-    )
+    const timeUp = () => {
+      // They are back, or no longer expected.
+      if (ids.size === 0) return
+      if (!this.isReady()) return this.wait(ids)
+      this.gone = new Set([...this.gone, ...ids])
+      this.onGone()
+    }
+    // The timer may be overdue because we slept, and some of them back meanwhile. So the bridge has the last word.
+    const timer = setTimeout(() => this.catchUp(timeUp), Math.min(this.patience, MAX_PATIENCE))
     for (const id of ids) this.waits.set(id, { ids, timer })
   }
 }
