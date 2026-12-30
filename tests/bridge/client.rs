@@ -1,5 +1,6 @@
 //! A WebSocket client for the tests, and a bridge for it to talk to.
 
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,6 +10,7 @@ use event_bridge::{App, http};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -23,11 +25,17 @@ const SILENCE: Duration = Duration::from_millis(300);
 
 /// Starts a bridge in this process, on a free port.
 pub async fn start(config: Config) -> (SocketAddr, App) {
+    let (address, app, _) = start_to_stop(config).await;
+    (address, app)
+}
+
+/// The same, with the task that ends once the bridge has stopped.
+pub async fn start_to_stop(config: Config) -> (SocketAddr, App, JoinHandle<io::Result<()>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let app = App::new(config);
-    tokio::spawn(http::serve(listener, app.clone()));
-    (address, app)
+    let serving = tokio::spawn(http::serve(listener, app.clone()));
+    (address, app, serving)
 }
 
 pub fn websocket_url(address: SocketAddr) -> String {
@@ -36,6 +44,24 @@ pub fn websocket_url(address: SocketAddr) -> String {
 
 pub fn publish_frame(topic: &str, data: &str) -> String {
     format!(r#"{{"op":"publish","topic":"{topic}","data":{data}}}"#)
+}
+
+/// Publishes `data` as the topic's state.
+pub fn state_frame(topic: &str, data: &str) -> String {
+    format!(r#"{{"op":"publish","topic":"{topic}","data":{data},"state":true}}"#)
+}
+
+pub fn join_frame(topic: &str, id: &str, info: &str) -> String {
+    format!(r#"{{"op":"join","topic":"{topic}","id":"{id}","info":{info}}}"#)
+}
+
+/// The news that a member joined or changed.
+pub fn member_frame(topic: &str, id: &str, info: &str) -> String {
+    format!(r#"{{"op":"member","topic":"{topic}","id":"{id}","info":{info}}}"#)
+}
+
+pub fn left_frame(topic: &str, id: &str) -> String {
+    format!(r#"{{"op":"left","topic":"{topic}","id":"{id}"}}"#)
 }
 
 /// A topic no other test, and no earlier run, has used: a bridge numbers its messages for as long as it runs.
@@ -73,6 +99,19 @@ impl Client {
         self.settle().await;
     }
 
+    pub async fn unsubscribe(&mut self, topic: &str) {
+        self.send(format!(r#"{{"op":"unsubscribe","topic":"{topic}"}}"#)).await;
+    }
+
+    /// Becomes a member of the topic's room, and returns once the bridge has said how it is. That comes first, and then
+    /// the news to all members that we joined.
+    pub async fn join(&mut self, topic: &str, id: &str, info: &str) -> String {
+        self.send(join_frame(topic, id, info)).await;
+        let room = self.receive().await;
+        assert_eq!(self.receive().await, member_frame(topic, id, info));
+        room
+    }
+
     /// Waits until the bridge has handled everything sent so far: it answers a client's frames in order.
     pub async fn settle(&mut self) {
         self.send("?").await;
@@ -84,9 +123,12 @@ impl Client {
         self.next_text().await.expect("the bridge closed the connection")
     }
 
+    pub async fn receive_json(&mut self) -> Value {
+        serde_json::from_str(&self.receive().await).unwrap()
+    }
+
     pub async fn receive_seq(&mut self) -> u64 {
-        let frame: Value = serde_json::from_str(&self.receive().await).unwrap();
-        frame["seq"].as_u64().unwrap()
+        self.receive_json().await["seq"].as_u64().unwrap()
     }
 
     pub async fn receive_nothing(&mut self) {

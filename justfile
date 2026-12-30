@@ -51,21 +51,38 @@ load url *args:
 image:
     {{container}} build --format docker --build-arg BRIDGE_COMMIT={{commit}} -t localhost/event-bridge .
 
-# Build the image, start it as locked down as the systemd unit does, run the contract tests against it, and stop it.
+# Build the image, start it as the systemd unit does, run the contract tests against it, and restart it.
 image-check: image
     #!/usr/bin/env bash
     set -euo pipefail
     name="event-bridge-check-$$"
-    trap '{{container}} rm --force "$name" >/dev/null 2>&1 || true' EXIT
-    {{container}} run -d --name "$name" --read-only --read-only-tmpfs=false --cap-drop all --security-opt no-new-privileges --memory 1g \
-        --publish 127.0.0.1::8080 localhost/event-bridge >/dev/null
-    for _ in {1..20}; do
-        if {{container}} exec "$name" /event-bridge health 2>/dev/null; then healthy=yes; break; fi
-        sleep 0.5
-    done
-    [[ ${healthy:-} ]] || { {{container}} logs "$name"; echo "error: not healthy" >&2; exit 1; }
-    just contract "ws://$({{container}} port "$name" 8080)/ws"
-    # Podman kills it after 10 seconds, and then the exit code isn't 0.
-    {{container}} stop "$name" >/dev/null
-    {{container}} logs "$name"
-    [[ $({{container}} inspect --format '{{ "{{.State.ExitCode}}" }}' "$name") == 0 ]] || { echo "error: didn't stop by itself" >&2; exit 1; }
+    cleanup() {
+        {{container}} rm --force "$name" >/dev/null 2>&1 || true
+        {{container}} volume rm "$name" >/dev/null 2>&1 || true
+    }
+    trap cleanup EXIT
+    start() {
+        {{container}} run -d --name "$name" --read-only --read-only-tmpfs=false --cap-drop all --security-opt no-new-privileges --memory 1g \
+            --publish 127.0.0.1::8080 --volume "$name:/data" --env BRIDGE_STATE_FILE=/data/state.redb localhost/event-bridge >/dev/null
+        for _ in {1..20}; do
+            if {{container}} exec "$name" /event-bridge health 2>/dev/null; then return; fi
+            sleep 0.5
+        done
+        {{container}} logs "$name"; echo "error: not healthy" >&2; exit 1
+    }
+    stop() {
+        # Podman kills it after 10 seconds, and then the exit code isn't 0.
+        {{container}} stop "$name" >/dev/null
+        {{container}} logs "$name"
+        [[ $({{container}} inspect --format '{{ "{{.State.ExitCode}}" }}' "$name") == 0 ]] || { echo "error: didn't stop by itself" >&2; exit 1; }
+    }
+    start
+    address=$({{container}} port "$name" 8080)
+    just contract "ws://$address/ws"
+    curl --fail --silent --show-error --output /dev/null "http://$address/publish" \
+        --data '{"op":"publish","topic":"image-check","data":{"round":1},"state":true}'
+    stop
+    {{container}} rm "$name" >/dev/null
+    start
+    [[ $({{container}} exec "$name" /event-bridge states image-check) == '{"round":1}' ]] || { echo "error: the state is gone" >&2; exit 1; }
+    stop

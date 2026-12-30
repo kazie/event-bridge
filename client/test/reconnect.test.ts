@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BridgeClient, type ConnectionStatus } from '../src/index.ts'
-import { opened, settled, TestBridge, uniqueTopic } from './bridge.ts'
+import { opened, settled, stubPage, TestBridge, uniqueTopic } from './bridge.ts'
 
 // These stop and start a bridge of their own, so they can't use one at `BRIDGE_URL`.
 describe.skipIf(process.env.BRIDGE_URL)('reconnecting', () => {
@@ -103,9 +103,7 @@ describe.skipIf(process.env.BRIDGE_URL)('reconnecting', () => {
   it.each(['online', 'visibilitychange'])('retries at once on %s', async (event) => {
     // Longer than this test may take: it only passes by not waiting.
     vi.spyOn(Math, 'random').mockReturnValue(1000)
-    const page = Object.assign(new EventTarget(), { visibilityState: 'hidden' })
-    vi.stubGlobal('window', page)
-    vi.stubGlobal('document', page)
+    const page = stubPage('hidden')
     await bridge.start()
     client = new BridgeClient(bridge.url)
     await opened(client)

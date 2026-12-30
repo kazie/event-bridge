@@ -1,6 +1,6 @@
 [package]
 name = "event-bridge"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.100"
 description = "A small WebSocket pub/sub bridge for web apps without a backend."
@@ -11,6 +11,7 @@ repository = "https://github.com/kazie/event-bridge"
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
+redb = "5.0.1"
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 thiserror = "2.0.27"

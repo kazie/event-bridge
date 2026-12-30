@@ -1,20 +1,21 @@
 //! One WebSocket, from the upgrade to the close.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::future::pending;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::ws::{CloseCode, CloseFrame, Message, WebSocket, close_code};
+use axum::extract::ws::{CloseCode, CloseFrame, Message, Utf8Bytes, WebSocket, close_code};
 use tokio::task;
-use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until, timeout};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::{StreamExt, StreamMap};
 
 use crate::App;
 use crate::broker::Delivery;
-use crate::protocol::{self, ClientFrame, FrameError, Publish, ServerFrame, Topic};
+use crate::protocol::{self, ClientFrame, FrameError, Member, ServerFrame, Topic};
 
 /// How long a connection may take to close in order before it is cut.
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
@@ -50,10 +51,96 @@ impl Ended {
     }
 }
 
-type Subscriptions = StreamMap<Topic, BroadcastStream<Delivery>>;
+/// What a connection subscribes to, and which of those topics' rooms it has joined. Dropping it leaves them.
+struct Subscriptions<'a> {
+    app: &'a App,
+    /// axum runs every WebSocket in a task of its own, and this never outlives it: tokio may give the id to another
+    /// task then.
+    connection: task::Id,
+    streams: StreamMap<Topic, BroadcastStream<Delivery>>,
+    /// With whether we have passed on how the room was. What is still waiting before that is for those who were members
+    /// then.
+    joined: HashMap<Topic, bool>,
+}
 
-pub async fn run(mut socket: WebSocket, app: App) {
-    let ended = relay(&mut socket, &app).await;
+impl Subscriptions<'_> {
+    fn subscribe(&mut self, topic: Topic) -> Result<(), FrameError> {
+        if self.is_new(&topic)? {
+            let receiver = self.app.broker.subscribe(&topic)?;
+            self.streams.insert(topic, receiver.into());
+        }
+        Ok(())
+    }
+
+    fn join(&mut self, topic: Topic, member: &Member) -> Result<(), FrameError> {
+        let is_new = self.is_new(&topic)?;
+        let receiver = self.app.broker.join(&topic, member, self.connection)?;
+        if is_new {
+            self.streams.insert(topic.clone(), receiver.into());
+        }
+        self.joined.entry(topic).or_default();
+        Ok(())
+    }
+
+    fn unsubscribe(&mut self, topic: &Topic) {
+        self.streams.remove(topic);
+        if self.joined.remove(topic).is_some() {
+            self.app.broker.leave(topic, self.connection);
+        }
+    }
+
+    /// Whether the topic needs a receiver. A second one in place of the first would lose what the first still holds.
+    fn is_new(&self, topic: &Topic) -> Result<bool, FrameError> {
+        let is_new = !self.streams.contains_key(topic);
+        if is_new && self.streams.len() >= MAX_TOPICS { Err(FrameError::TooManyTopics) } else { Ok(is_new) }
+    }
+
+    /// The next frame that is for this connection. `None` without subscriptions.
+    async fn next(&mut self) -> Option<Result<Utf8Bytes, BroadcastStreamRecvError>> {
+        loop {
+            let (topic, delivery) = self.streams.next().await?;
+            let delivery = match delivery {
+                Ok(delivery) => delivery,
+                Err(error) => return Some(Err(error)),
+            };
+            let mut has_entered = self.joined.get_mut(&topic);
+            if delivery.is_for(self.connection, has_entered.as_deref() == Some(&true)) {
+                if delivery.is_room()
+                    && let Some(has_entered) = &mut has_entered
+                {
+                    **has_entered = true;
+                }
+                return Some(Ok(delivery.into_text()));
+            }
+        }
+    }
+}
+
+impl Drop for Subscriptions<'_> {
+    fn drop(&mut self) {
+        // At shutdown everyone goes, and is about to come back.
+        if !self.app.stop.is_cancelled() {
+            for topic in self.joined.keys() {
+                self.app.broker.leave(topic, self.connection);
+            }
+        }
+    }
+}
+
+pub async fn run(socket: WebSocket, app: App) {
+    let mut subscriptions =
+        Subscriptions { app: &app, connection: task::id(), streams: StreamMap::new(), joined: HashMap::new() };
+    app.connections.track_future(serve(socket, &app, &mut subscriptions)).await;
+    // Someone who only reloads the page is back before the others are told, and keeps their place in the list.
+    if !subscriptions.joined.is_empty() {
+        let _: Option<()> = app.stop.run_until_cancelled(sleep(app.config.rejoin_time)).await;
+    }
+}
+
+async fn serve(mut socket: WebSocket, app: &App, subscriptions: &mut Subscriptions<'_>) {
+    let ended = relay(&mut socket, app, subscriptions).await;
+    // Nobody reads them any more. The rooms aren't left yet.
+    subscriptions.streams.clear();
     let goodbye = async {
         if let Some(code) = ended.close_code() {
             if !matches!(ended, Ended::Shutdown) {
@@ -75,12 +162,8 @@ pub async fn run(mut socket: WebSocket, app: App) {
     let _: Result<_, _> = timeout(CLOSE_WAIT, goodbye).await;
 }
 
-/// Passes frames both ways until the connection ends. Dropping the subscriptions at the end unsubscribes.
-async fn relay(socket: &mut WebSocket, app: &App) -> Ended {
-    // axum runs every WebSocket in a task of its own.
-    let client = task::id();
-    let mut subscriptions = Subscriptions::new();
-
+/// Passes frames both ways until the connection ends.
+async fn relay(socket: &mut WebSocket, app: &App, subscriptions: &mut Subscriptions<'_>) -> Ended {
     let period = app.config.ping_period;
     let patience = app.config.response_timeout;
     let mut ping = interval_at(Instant::now() + period, period);
@@ -94,14 +177,14 @@ async fn relay(socket: &mut WebSocket, app: &App) -> Ended {
             () = &mut stop => return Ended::Shutdown,
             () = &mut no_pong => return Ended::NoPong,
             _ = ping.tick() => Message::Ping(Bytes::new()),
-            Some((_, delivery)) = subscriptions.next() => match delivery {
-                Ok(delivery) if delivery.skip == Some(client) => continue,
-                Ok(delivery) => Message::Text(delivery.text),
+            Some(frame) = subscriptions.next() => match frame {
+                Ok(text) => Message::Text(text),
                 Err(BroadcastStreamRecvError::Lagged(_)) => return Ended::TooSlow,
             },
             incoming = socket.recv() => match incoming {
-                Some(Ok(Message::Text(text))) => match apply(&text, client, app, &mut subscriptions) {
-                    Ok(()) => continue,
+                Some(Ok(Message::Text(text))) => match apply(&text, app, subscriptions) {
+                    Ok(None) => continue,
+                    Ok(Some(answer)) => Message::Text(answer.encode().into()),
                     Err(error) => Message::Text(ServerFrame::from(error).encode().into()),
                 },
                 Some(Ok(Message::Pong(_))) => {
@@ -126,27 +209,61 @@ async fn relay(socket: &mut WebSocket, app: &App) -> Ended {
     }
 }
 
-/// Does what a client's frame asks for.
-fn apply(text: &str, client: task::Id, app: &App, subscriptions: &mut Subscriptions) -> Result<(), FrameError> {
+/// Does what a client's frame asks for. The answer to it, if it has one of its own.
+fn apply(text: &str, app: &App, subscriptions: &mut Subscriptions) -> Result<Option<ServerFrame<'static>>, FrameError> {
     match protocol::parse(text)? {
-        // A second receiver in place of the first would lose what the first still holds.
-        ClientFrame::Subscribe(topic) if subscriptions.contains_key(&topic) => {}
-        ClientFrame::Subscribe(_) if subscriptions.len() >= MAX_TOPICS => return Err(FrameError::TooManyTopics),
-        ClientFrame::Subscribe(topic) => {
-            let receiver = app.broker.subscribe(&topic)?;
-            subscriptions.insert(topic, receiver.into());
+        ClientFrame::Subscribe(topic) => subscriptions.subscribe(topic)?,
+        ClientFrame::Unsubscribe(topic) => subscriptions.unsubscribe(&topic),
+        ClientFrame::Join(topic, member) => subscriptions.join(topic, &member)?,
+        ClientFrame::Publish(message) => {
+            app.broker.publish(&message, Some(subscriptions.connection))?;
         }
-        ClientFrame::Unsubscribe(topic) => {
-            subscriptions.remove(&topic);
-        }
-        ClientFrame::Publish(Publish { topic, data, echo }) => {
-            app.broker.publish(&topic, data, (!echo).then_some(client));
-        }
+        ClientFrame::Ping => return Ok(Some(ServerFrame::Pong { time: app.clock.now() })),
     }
-    Ok(())
+    Ok(None)
 }
 
 fn is_too_large(error: &axum::Error) -> bool {
     let cause = error.source().and_then(|source| source.downcast_ref());
     matches!(cause, Some(tungstenite::Error::Capacity(_)))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::value::RawValue;
+
+    use super::*;
+    use crate::config::Config;
+
+    #[tokio::test]
+    async fn a_subscriber_who_joins_hears_nothing_about_members_from_before() {
+        let topic = || Topic::new("t").unwrap();
+        let member = |id: &str| Member { id: id.into(), info: RawValue::NULL.to_owned().into() };
+        // In a task, as every connection is.
+        let play = async move {
+            let app = App::new(Config::default());
+            let other = tokio::spawn(pending::<()>()).id();
+            let mut subscriptions =
+                Subscriptions { app: &app, connection: task::id(), streams: StreamMap::new(), joined: HashMap::new() };
+            subscriptions.subscribe(topic()).unwrap();
+            app.broker.join(&topic(), &member("bob"), other).unwrap();
+            app.broker.leave(&topic(), other);
+            subscriptions.join(topic(), &member("ada")).unwrap();
+            app.broker.join(&topic(), &member("eve"), other).unwrap();
+
+            let mut received = Vec::new();
+            for _ in 0..3 {
+                received.push(subscriptions.next().await.unwrap().unwrap().to_string());
+            }
+            received
+        };
+        assert_eq!(
+            tokio::spawn(play).await.unwrap(),
+            [
+                r#"{"op":"room","topic":"t","state":null,"members":[{"id":"ada","info":null}]}"#,
+                r#"{"op":"member","topic":"t","id":"ada","info":null}"#,
+                r#"{"op":"member","topic":"t","id":"eve","info":null}"#,
+            ]
+        );
+    }
 }

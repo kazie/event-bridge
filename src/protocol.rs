@@ -1,13 +1,21 @@
 //! The wire format: JSON objects with an `op`.
 
 use std::borrow::Cow;
+use std::ops::Not;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-/// Counted in UTF-16 units, as JavaScript's `length` does.
-const MAX_TOPIC_LENGTH: usize = 256;
+/// For topics and members' ids. Counted in UTF-16 units, as JavaScript's `length` does.
+const MAX_NAME_LENGTH: usize = 256;
+
+/// For what a member says about itself. Everyone in the room gets everyone's.
+const MAX_INFO_BYTES: usize = 1024;
+
+fn is_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.encode_utf16().count() <= MAX_NAME_LENGTH
+}
 
 /// The name of a topic. Only valid names exist.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
@@ -15,10 +23,28 @@ pub struct Topic(Arc<str>);
 
 impl Topic {
     pub fn new(name: &str) -> Result<Self, FrameError> {
-        if name.trim().is_empty() || name.encode_utf16().count() > MAX_TOPIC_LENGTH {
-            return Err(FrameError::InvalidTopic);
+        if is_name(name) { Ok(Self(name.into())) } else { Err(FrameError::InvalidTopic) }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Someone in a room, as the others see them.
+#[derive(Debug, Clone, Serialize)]
+pub struct Member {
+    /// Chosen by the client. Connections that give the same id are the same member.
+    pub id: Arc<str>,
+    pub info: Arc<RawValue>,
+}
+
+impl Member {
+    fn new(id: &str, info: &RawValue) -> Result<Self, FrameError> {
+        if !is_name(id) || info.get().len() > MAX_INFO_BYTES {
+            return Err(FrameError::InvalidMember);
         }
-        Ok(Self(name.into()))
+        Ok(Self { id: id.into(), info: info.to_owned().into() })
     }
 }
 
@@ -31,6 +57,10 @@ pub enum FrameError {
     InvalidTopic,
     #[error("Too many topics")]
     TooManyTopics,
+    #[error("Invalid member")]
+    InvalidMember,
+    #[error("Too much state")]
+    TooMuchState,
 }
 
 /// A frame from a client.
@@ -39,6 +69,9 @@ pub enum ClientFrame<'a> {
     Subscribe(Topic),
     Unsubscribe(Topic),
     Publish(Publish<'a>),
+    /// Subscribes, and lists the client as a member of the topic's room. Again, to change its info.
+    Join(Topic, Member),
+    Ping,
 }
 
 #[derive(Debug)]
@@ -48,6 +81,8 @@ pub struct Publish<'a> {
     pub data: &'a RawValue,
     /// Whether the publisher gets the message too, when it is subscribed to the topic.
     pub echo: bool,
+    /// Whether to keep the message as the topic's state, for those who join later.
+    pub state: bool,
 }
 
 /// Reads a frame in two steps, first the `op` and then the fields that go with it: serde's tagged enums can't borrow
@@ -59,6 +94,8 @@ pub fn parse(text: &str) -> Result<ClientFrame<'_>, FrameError> {
         Subscribe,
         Unsubscribe,
         Publish,
+        Join,
+        Ping,
     }
 
     #[derive(Deserialize)]
@@ -80,6 +117,18 @@ pub fn parse(text: &str) -> Result<ClientFrame<'_>, FrameError> {
         data: &'a RawValue,
         #[serde(default = "echo_by_default")]
         echo: bool,
+        #[serde(default)]
+        state: bool,
+    }
+
+    #[derive(Deserialize)]
+    struct Joining<'a> {
+        #[serde(borrow)]
+        topic: Cow<'a, str>,
+        #[serde(borrow)]
+        id: Cow<'a, str>,
+        #[serde(borrow, default)]
+        info: Option<&'a RawValue>,
     }
 
     // serde would also fill the structs from an array.
@@ -90,9 +139,14 @@ pub fn parse(text: &str) -> Result<ClientFrame<'_>, FrameError> {
         Op::Subscribe => Ok(ClientFrame::Subscribe(Topic::new(&fields::<Subscription>(text)?.topic)?)),
         Op::Unsubscribe => Ok(ClientFrame::Unsubscribe(Topic::new(&fields::<Subscription>(text)?.topic)?)),
         Op::Publish => {
-            let Publication { topic, data, echo } = fields(text)?;
-            Ok(ClientFrame::Publish(Publish { topic: Topic::new(&topic)?, data, echo }))
+            let Publication { topic, data, echo, state } = fields(text)?;
+            Ok(ClientFrame::Publish(Publish { topic: Topic::new(&topic)?, data, echo, state }))
         }
+        Op::Join => {
+            let Joining { topic, id, info } = fields(text)?;
+            Ok(ClientFrame::Join(Topic::new(&topic)?, Member::new(&id, info.unwrap_or(RawValue::NULL))?))
+        }
+        Op::Ping => Ok(ClientFrame::Ping),
     }
 }
 
@@ -112,6 +166,30 @@ pub enum ServerFrame<'a> {
         topic: &'a Topic,
         seq: u64,
         data: &'a RawValue,
+        /// Left out of ordinary messages.
+        #[serde(skip_serializing_if = "Not::not")]
+        state: bool,
+    },
+    /// The answer to a join: how things are. What comes after it says what changed.
+    Room {
+        topic: &'a Topic,
+        state: Option<&'a RawValue>,
+        /// In the order they joined.
+        members: &'a [Member],
+    },
+    /// Someone joined, or changed their info.
+    Member {
+        topic: &'a Topic,
+        id: &'a str,
+        info: &'a RawValue,
+    },
+    Left {
+        topic: &'a Topic,
+        id: &'a str,
+    },
+    /// `time` is the bridge's clock, in milliseconds since 1970.
+    Pong {
+        time: u64,
     },
     /// The answer to an HTTP publish.
     Published {
@@ -153,7 +231,7 @@ mod tests {
     fn relayed(data: &str) -> String {
         let frame = format!(r#"{{"op":"publish","topic":"t","data":{data}}}"#);
         let topic = Topic::new("t").unwrap();
-        ServerFrame::Message { topic: &topic, seq: 7, data: publish(&frame).data }.encode()
+        ServerFrame::Message { topic: &topic, seq: 7, data: publish(&frame).data, state: false }.encode()
     }
 
     #[test]
@@ -198,6 +276,8 @@ mod tests {
             r#"{"op":"publish","topic":"t","data":nope}"#,
             r#"{"op":"publish","topic":"t","data":{"a":NaN}}"#,
             r#"{"op":"publish","topic":"t","data":1,"echo":null}"#,
+            r#"{"op":"publish","topic":"t","data":1,"state":1}"#,
+            r#"{"op":"join","topic":"t"}"#,
             r#"{"op":"publish","topic":"t","data":1} trailing"#,
         ] {
             assert_eq!(parse(frame).unwrap_err(), FrameError::Malformed, "{frame}");
@@ -212,6 +292,24 @@ mod tests {
             assert_eq!(Topic::new(name).unwrap_err(), FrameError::InvalidTopic);
         }
         assert_eq!(parse(r#"{"op":"subscribe","topic":"  "}"#).unwrap_err(), FrameError::InvalidTopic);
+    }
+
+    #[test]
+    fn members_have_an_id_and_at_most_a_kibibyte_of_info() {
+        let join = |id: &str, info: &str| {
+            parse(&format!(r#"{{"op":"join","topic":"t","id":"{id}","info":{info}}}"#)).map(|frame| match frame {
+                ClientFrame::Join(_, member) => member.info.get().len(),
+                other => panic!("not a join: {other:?}"),
+            })
+        };
+        let text = |length: usize| format!(r#""{}""#, "x".repeat(length - 2));
+        assert_eq!(join("p", &text(1024)), Ok(1024));
+        assert_eq!(join("p", &text(1025)), Err(FrameError::InvalidMember));
+        assert_eq!(join(" ", "1"), Err(FrameError::InvalidMember));
+        assert!(matches!(
+            parse(r#"{"op":"join","topic":"t","id":"p"}"#),
+            Ok(ClientFrame::Join(_, member)) if member.info.get() == "null"
+        ));
     }
 
     #[test]
@@ -241,7 +339,7 @@ mod tests {
         fn subscribers_get_the_data_that_was_published(data in any_json(), name in "\\PC{0,20}[a-z/]\\PC{0,20}") {
             let frame = json!({ "op": "publish", "topic": name, "data": data }).to_string();
             let Publish { topic, data: raw, .. } = publish(&frame);
-            let sent = ServerFrame::Message { topic: &topic, seq: 1, data: raw }.encode();
+            let sent = ServerFrame::Message { topic: &topic, seq: 1, data: raw, state: false }.encode();
             let received: Value = serde_json::from_str(&sent).unwrap();
             prop_assert_eq!(received, json!({ "op": "message", "topic": name, "seq": 1, "data": data }));
         }

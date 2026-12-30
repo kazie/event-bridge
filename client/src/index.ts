@@ -1,15 +1,42 @@
 import ReconnectingWebSocket from 'partysocket/ws'
 import { BaseClient } from './base.ts'
+import { Clock, deviceTime } from './clock.ts'
+import type { ServerFrame } from './protocol.ts'
 
 export type * from './types.ts'
 
-/** Messages kept while disconnected. Beyond that the oldest are dropped. */
-const MAX_QUEUED = 100
+/** How often to ask the bridge for a sign of life, and for the time. */
+const PING_PERIOD = 15_000
 
-/** A connection to the bridge that comes back by itself, with its subscriptions. */
+/** How long to wait for that sign before giving up on the connection. */
+const ANSWER_TIMEOUT = 20_000
+
+/** The most it can become. */
+const MAX_ANSWER_TIMEOUT = 160_000
+
+/** The same after waking up, when the connection may well be dead and someone is looking at the page. */
+const WAKE_UP_TIMEOUT = 5_000
+
+/** The bridge's close code for a message over its size limit. */
+const TOO_LARGE = 1009
+
+/** Pings right after connecting, one after the other: the fastest answer tells the time best. */
+const FIRST_PINGS = 5
+
+/** A connection to the bridge that comes back by itself, with its subscriptions and rooms. */
 export class BridgeClient extends BaseClient {
   private socket: ReconnectingWebSocket
-  private queue: string[] = []
+  private readonly clock = new Clock()
+  /** When the pings were sent that haven't been answered yet. The answers come in the same order. */
+  private pings: number[] = []
+  private pingsToGo = 0
+  private pingTimer?: ReturnType<typeof setInterval>
+  private answerTimer?: ReturnType<typeof setTimeout>
+  /**
+   * Doubled each time it was too short: a large state can hold up the answers on a slow connection, and is sent again on
+   * the next.
+   */
+  private answerTimeout = ANSWER_TIMEOUT
   private readonly closing = new AbortController()
 
   constructor(private readonly url: string) {
@@ -17,18 +44,22 @@ export class BridgeClient extends BaseClient {
     this.socket = this.connect()
     if (typeof document !== 'undefined') {
       const { signal } = this.closing
-      window.addEventListener('online', this.retryNow, { signal })
-      document.addEventListener('visibilitychange', this.retryNow, { signal })
+      window.addEventListener('online', this.wakeUp, { signal })
+      document.addEventListener('visibilitychange', this.wakeUp, { signal })
     }
   }
 
-  close(): void {
+  now(): number {
+    return this.clock.now()
+  }
+
+  get clockError(): number {
+    return this.clock.error
+  }
+
+  protected disconnect(): void {
     this.closing.abort()
-    this.queue = []
-    // It would announce a lost connection.
-    this.socket.onclose = null
-    this.socket.close()
-    this.setStatus('closed')
+    this.drop(this.socket)
   }
 
   private connect(): ReconnectingWebSocket {
@@ -41,35 +72,85 @@ export class BridgeClient extends BaseClient {
       maxEnqueuedMessages: 0,
     })
     socket.onopen = () => {
-      this.subscribeAgain()
-      for (const frame of this.queue) this.send(frame)
-      this.queue = []
-      this.setStatus('open')
+      this.pingsToGo = FIRST_PINGS
+      // Before the rooms are joined: their timers need the clock.
+      this.ping()
+      this.pingTimer = setInterval(() => this.ping(), PING_PERIOD)
+      this.connected()
     }
     socket.onclose = ({ code, reason }) => {
+      this.stopPinging()
       // The bridge always gives one, networks never do.
       if (reason) this.warn(`connection closed: ${reason} (${code})`)
-      this.setStatus('connecting')
+      if (code === TOO_LARGE) this.refusedState()
+      this.disconnected()
     }
-    socket.onmessage = (event) => this.receive(JSON.parse(event.data))
+    socket.onmessage = (event) => {
+      // Whatever it is, the connection is alive.
+      this.stopWaiting()
+      const frame: ServerFrame = JSON.parse(event.data)
+      if (frame.op === 'pong') this.answered(frame.time)
+      else this.receive(frame)
+    }
     return socket
   }
 
-  /** Skips the rest of the wait for the next attempt, once the network or the tab is back. */
-  private readonly retryNow = () => {
-    if (document.visibilityState === 'hidden' || this.socket.readyState !== WebSocket.CLOSED) return
-    // `socket.reconnect()` would still sit out the wait.
-    this.socket.close()
-    this.socket = this.connect()
+  /** Lets go of a socket, which has nothing to say to us any more. */
+  private drop(socket: ReconnectingWebSocket): void {
+    this.stopPinging()
+    socket.onopen = socket.onclose = socket.onmessage = null
+    socket.close()
   }
 
-  protected send(frame: string, keep = false): boolean {
-    if (this.status === 'closed') return false
-    if (this.socket.send(frame)) return true
-    if (keep) {
-      this.queue.push(frame)
-      if (this.queue.length > MAX_QUEUED) this.queue.shift()
+  /** At once: `socket.reconnect()` would sit out the wait for the next attempt. */
+  private reconnect(): void {
+    this.drop(this.socket)
+    this.socket = this.connect()
+    this.disconnected()
+  }
+
+  /** The network or the tab is back. */
+  private readonly wakeUp = () => {
+    if (document.visibilityState === 'hidden') return
+    if (this.socket.readyState === WebSocket.CLOSED) this.reconnect()
+    // It may have died in our sleep, which nobody tells us.
+    else {
+      this.stopWaiting()
+      this.ping(WAKE_UP_TIMEOUT)
     }
-    return false
+  }
+
+  private ping(timeout = this.answerTimeout): void {
+    if (!this.transmit('{"op":"ping"}')) return
+    this.pings.push(deviceTime())
+    this.pingsToGo--
+    this.answerTimer ??= setTimeout(() => {
+      this.warn('the connection has gone silent, trying a new one')
+      this.answerTimeout = Math.min(this.answerTimeout * 2, MAX_ANSWER_TIMEOUT)
+      this.reconnect()
+    }, timeout)
+  }
+
+  private answered(time: number): void {
+    const askedAt = this.pings.shift()
+    if (askedAt !== undefined) this.clock.measure(askedAt, time)
+    if (this.pingsToGo > 0) this.ping()
+    // By the time of a regular ping, what was sent first has come through.
+    else if (this.pingsToGo < 0) this.answerTimeout = ANSWER_TIMEOUT
+  }
+
+  private stopPinging(): void {
+    clearInterval(this.pingTimer)
+    this.stopWaiting()
+    this.pings = []
+  }
+
+  private stopWaiting(): void {
+    clearTimeout(this.answerTimer)
+    this.answerTimer = undefined
+  }
+
+  protected transmit(frame: string): boolean {
+    return this.socket.send(frame)
   }
 }

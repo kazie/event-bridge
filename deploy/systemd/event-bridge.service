@@ -19,7 +19,9 @@ EnvironmentFile=%h/.config/event-bridge/event-bridge.env
 SyslogIdentifier=event-bridge
 ExecStartPre=-/usr/bin/podman rm --force --ignore event-bridge
 # The port is published on loopback only: the reverse proxy on this host is the way in.
-# The root filesystem is read-only and stays so (no tmpfs either): the bridge writes no files.
+# The root filesystem is read-only and stays so (no tmpfs either): the bridge writes only the rooms' latest states, to a
+# volume that Podman makes by itself. Nothing in it is older than two days, so it needs no backup. To look inside:
+#   podman exec event-bridge /event-bridge states
 # --log-driver none: the log already reaches the journal through this unit's stderr.
 # --health-on-failure kill: after 3 failed checks the container dies and systemd restarts it.
 ExecStart=/usr/bin/podman run --rm --name event-bridge \
@@ -29,6 +31,8 @@ ExecStart=/usr/bin/podman run --rm --name event-bridge \
   --memory 1g \
   --log-driver none \
   --publish 127.0.0.1:${EVENT_BRIDGE_HOST_PORT}:8080 \
+  --volume event-bridge-state:/data \
+  --env BRIDGE_STATE_FILE=/data/state.redb \
   --env RUST_LOG \
   --health-cmd '["/event-bridge", "health"]' \
   --health-interval 30s \

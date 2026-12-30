@@ -1,16 +1,21 @@
 //! What clients rely on, checked over the wire only. It runs against a bridge in this process, or against the one at
 //! `BRIDGE_URL` (`ws://localhost:8080/ws`), which must have the default settings.
 
+use std::cell::Cell;
 use std::env;
+use std::time::Duration;
 
 use event_bridge::config::Config;
 use reqwest::{StatusCode, Url};
 use serde_json::Value;
 use tokio::task::JoinSet;
+use tokio::time::sleep;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-use crate::client::{self, Client, publish_frame, unique_topic, websocket_url};
+use crate::client::{
+    self, Client, join_frame, left_frame, member_frame, publish_frame, state_frame, unique_topic, websocket_url,
+};
 
 const DEFAULT_MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
@@ -40,6 +45,14 @@ impl Bridge {
 
 fn message(topic: &str, seq: u64, data: &str) -> String {
     format!(r#"{{"op":"message","topic":"{topic}","seq":{seq},"data":{data}}}"#)
+}
+
+fn state_message(topic: &str, seq: u64, data: &str) -> String {
+    format!(r#"{{"op":"message","topic":"{topic}","seq":{seq},"data":{data},"state":true}}"#)
+}
+
+fn room(topic: &str, state: &str, members: &str) -> String {
+    format!(r#"{{"op":"room","topic":"{topic}","state":{state},"members":[{members}]}}"#)
 }
 
 /// A publish frame of exactly `size` bytes.
@@ -93,7 +106,7 @@ async fn stops_delivering_after_unsubscribe_and_keeps_counting() {
     client.publish(&topic, "1").await;
     assert_eq!(client.receive().await, message(&topic, 1, "1"));
 
-    client.send(format!(r#"{{"op":"unsubscribe","topic":"{topic}"}}"#)).await;
+    client.unsubscribe(&topic).await;
     client.publish(&topic, "2").await;
     client.receive_nothing().await;
 
@@ -280,4 +293,188 @@ async fn accepts_messages_up_to_a_mebibyte() {
     assert_eq!(bridge.post(too_large.clone()).await.0, StatusCode::PAYLOAD_TOO_LARGE);
     publisher.send_refused(too_large).await;
     subscriber.receive_nothing().await;
+}
+
+#[tokio::test]
+async fn a_late_joiner_gets_the_latest_state_and_who_is_there() {
+    let bridge = Bridge::get().await;
+    let topic = unique_topic("room");
+    let mut host = bridge.client().await;
+    let ada = r#"{"id":"host","info":{"name":"Ada"}}"#;
+    assert_eq!(host.join(&topic, "host", r#"{"name":"Ada"}"#).await, room(&topic, "null", ada));
+    for round in 1..=2 {
+        let state = format!(r#"{{"round":{round}}}"#);
+        host.send(state_frame(&topic, &state)).await;
+        assert_eq!(host.receive().await, state_message(&topic, round, &state));
+    }
+    host.publish(&topic, "3").await;
+    host.receive().await;
+
+    let mut late = bridge.client().await;
+    let members = format!(r#"{ada},{{"id":"late","info":null}}"#);
+    assert_eq!(late.join(&topic, "late", "null").await, room(&topic, r#"{"round":2}"#, &members));
+    assert_eq!(host.receive().await, member_frame(&topic, "late", "null"));
+
+    // An ordinary message like any other for those who are there, and `null` clears the state.
+    host.send(state_frame(&topic, "null")).await;
+    assert_eq!(late.receive().await, state_message(&topic, 4, "null"));
+    let mut later = bridge.client().await;
+    assert!(later.join(&topic, "later", "null").await.contains(r#""state":null"#));
+}
+
+#[tokio::test]
+async fn members_hear_who_joins_changes_and_leaves() {
+    let bridge = Bridge::get().await;
+    let topic = unique_topic("members");
+    let mut one = bridge.client().await;
+    let mut two = bridge.client().await;
+    one.join(&topic, "one", "1").await;
+    two.join(&topic, "two", "1").await;
+    assert_eq!(one.receive().await, member_frame(&topic, "two", "1"));
+
+    // Joining again changes the info, and changes nothing without a change.
+    two.send(join_frame(&topic, "two", "1")).await;
+    two.send(join_frame(&topic, "two", "2")).await;
+    assert_eq!(one.receive().await, member_frame(&topic, "two", "2"));
+    assert_eq!(two.receive().await, member_frame(&topic, "two", "2"));
+
+    two.unsubscribe(&topic).await;
+    two.settle().await;
+    assert_eq!(one.receive().await, left_frame(&topic, "two"));
+    one.publish(&topic, "1").await;
+    // None of it has used up a number.
+    assert_eq!(one.receive().await, message(&topic, 1, "1"));
+    two.receive_nothing().await;
+}
+
+#[tokio::test]
+async fn connections_with_the_same_id_are_one_member() {
+    let bridge = Bridge::get().await;
+    let topic = unique_topic("tabs");
+    let mut other = bridge.client().await;
+    other.join(&topic, "other", "1").await;
+    let mut tabs = [bridge.client().await, bridge.client().await];
+    tabs[0].join(&topic, "ada", "1").await;
+    assert_eq!(other.receive().await, member_frame(&topic, "ada", "1"));
+    tabs[1].send(join_frame(&topic, "ada", "1")).await;
+    let members = r#"{"id":"other","info":1},{"id":"ada","info":1}"#;
+    assert_eq!(tabs[1].receive().await, room(&topic, "null", members));
+
+    for tab in &mut tabs {
+        other.receive_nothing().await;
+        tab.unsubscribe(&topic).await;
+    }
+    assert_eq!(other.receive().await, left_frame(&topic, "ada"));
+}
+
+#[tokio::test]
+async fn those_who_only_subscribe_get_only_messages() {
+    let bridge = Bridge::get().await;
+    let topic = unique_topic("subscriber");
+    let mut subscriber = bridge.client().await;
+    subscriber.subscribe(&topic).await;
+    let mut member = bridge.client().await;
+    member.join(&topic, "ada", "1").await;
+    member.publish(&topic, "1").await;
+    member.send(state_frame(&topic, "2")).await;
+    member.unsubscribe(&topic).await;
+    member.publish(&topic, "3").await;
+    assert_eq!(subscriber.receive().await, message(&topic, 1, "1"));
+    assert_eq!(subscriber.receive().await, state_message(&topic, 2, "2"));
+    assert_eq!(subscriber.receive().await, message(&topic, 3, "3"));
+
+    // Not even the state, until it joins. That doesn't lose or repeat a message.
+    let mut late = bridge.client().await;
+    late.subscribe(&topic).await;
+    late.publish(&topic, "4").await;
+    late.send(join_frame(&topic, "late", "null")).await;
+    late.publish(&topic, "5").await;
+    assert_eq!(late.receive().await, message(&topic, 4, "4"));
+    assert_eq!(late.receive().await, room(&topic, "2", r#"{"id":"late","info":null}"#));
+    assert_eq!(late.receive().await, member_frame(&topic, "late", "null"));
+    assert_eq!(late.receive().await, message(&topic, 5, "5"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_room_and_what_follows_fit_together_while_others_publish() {
+    let bridge = Bridge::get().await;
+    let topic = unique_topic("race");
+    let mut publisher = bridge.client().await;
+    publisher.send(state_frame(&topic, "0")).await;
+    publisher.subscribe(&topic).await;
+    let all_joined = Cell::new(false);
+    let publishing = async {
+        for n in 1.. {
+            publisher.send(state_frame(&topic, &n.to_string())).await;
+            // Not so many at a time that a client falls behind.
+            if n > 100 {
+                publisher.receive().await;
+            }
+            if all_joined.get() {
+                break;
+            }
+        }
+    };
+    let joining = async {
+        for _ in 0..100 {
+            let mut client = bridge.client().await;
+            client.send(join_frame(&topic, "ada", "1")).await;
+            let room: Value = client.receive_json().await;
+            let mut state = room["state"].as_u64().unwrap();
+            // Every state after it, without a gap.
+            for _ in 0..5 {
+                let frame: Value = client.receive_json().await;
+                if frame["op"] == "message" {
+                    state += 1;
+                    assert_eq!(frame["data"], state);
+                }
+            }
+        }
+        all_joined.set(true);
+    };
+    tokio::join!(publishing, joining);
+}
+
+#[tokio::test]
+async fn refuses_members_without_an_id_or_with_too_much_info() {
+    let bridge = Bridge::get().await;
+    let mut client = bridge.client().await;
+    let topic = unique_topic("invalid");
+    let large = format!(r#""{}""#, "x".repeat(1024));
+    let long = "x".repeat(257);
+    for (id, info) in [(" ", "1"), (&long, "1"), ("ada", &large)] {
+        client.send(join_frame(&topic, id, info)).await;
+        assert_eq!(client.receive().await, r#"{"op":"error","message":"Invalid member"}"#);
+    }
+    client.send(join_frame(" ", "ada", "1")).await;
+    assert_eq!(client.receive().await, r#"{"op":"error","message":"Invalid topic"}"#);
+    client.publish(&topic, "1").await;
+    client.receive_nothing().await;
+}
+
+#[tokio::test]
+async fn answers_a_ping_with_its_clock() {
+    let bridge = Bridge::get().await;
+    let mut client = bridge.client().await;
+    let mut times = Vec::new();
+    for _ in 0..2 {
+        client.send(r#"{"op":"ping"}"#).await;
+        let pong = client.receive().await;
+        let time = pong.strip_prefix(r#"{"op":"pong","time":"#).and_then(|rest| rest.strip_suffix('}'));
+        times.push(time.expect("a pong").parse::<u64>().unwrap());
+        sleep(Duration::from_millis(100)).await;
+    }
+    // Milliseconds since 1970: this test was written in 2026.
+    assert!(times[0] > 1_767_225_600_000, "{times:?}");
+    assert!((90..5000).contains(&(times[1] - times[0])), "{times:?}");
+}
+
+#[tokio::test]
+async fn sets_the_state_over_http() {
+    let bridge = Bridge::get().await;
+    let topic = unique_topic("http state");
+    let (status, _) = bridge.post(state_frame(&topic, "[1]")).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let mut client = bridge.client().await;
+    assert_eq!(client.join(&topic, "ada", "1").await, room(&topic, "[1]", r#"{"id":"ada","info":1}"#));
 }

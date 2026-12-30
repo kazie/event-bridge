@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 
-use crate::client::{Client, PATIENCE, start, unique_topic, websocket_url};
+use crate::client::{Client, PATIENCE, join_frame, left_frame, start, state_frame, unique_topic, websocket_url};
 
 async fn start_and_connect(config: Config) -> (Client, SocketAddr) {
     let (address, _app) = start(config).await;
@@ -114,7 +114,7 @@ async fn limits_the_topics_of_one_connection() {
     client.subscribe("t0").await;
     client.send(r#"{"op":"subscribe","topic":"one more"}"#).await;
     assert_eq!(client.receive().await, r#"{"op":"error","message":"Too many topics"}"#);
-    client.send(r#"{"op":"unsubscribe","topic":"t0"}"#).await;
+    client.unsubscribe("t0").await;
     client.subscribe("one more").await;
 }
 
@@ -136,12 +136,58 @@ async fn says_goodbye_at_shutdown_without_waiting_for_the_unresponsive() {
 }
 
 #[tokio::test]
-async fn health_counts_connections_and_topics() {
+async fn health_counts_connections_topics_and_states() {
     let (mut client, address) = start_and_connect(Config { commit: "abc".into(), ..Config::default() }).await;
     client.subscribe("t").await;
+    client.send(state_frame("elsewhere", "1")).await;
+    client.settle().await;
     let answer = reqwest::get(format!("http://{address}/health")).await.unwrap();
     assert_eq!(answer.status(), 200);
     let version = env!("CARGO_PKG_VERSION");
-    let expected = format!(r#"{{"status":"ok","version":"{version}","commit":"abc","connections":1,"topics":1}}"#);
+    let expected = format!(
+        r#"{{"status":"ok","version":"{version}","commit":"abc","connections":1,"topics":1,"states":1,"saving":false}}"#
+    );
     assert_eq!(answer.text().await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn a_member_who_reloads_the_page_never_leaves() {
+    let config = Config { rejoin_time: Duration::from_millis(500), ..Config::default() };
+    let (mut other, address) = start_and_connect(config).await;
+    let mut reloading = Client::connect(websocket_url(address)).await;
+    reloading.join("t", "ada", "1").await;
+    other.join("t", "other", "1").await;
+
+    reloading.close().await;
+    let mut reloaded = Client::connect(websocket_url(address)).await;
+    reloaded.send(join_frame("t", "ada", "1")).await;
+    // Still first in the list.
+    let members = r#"[{"id":"ada","info":1},{"id":"other","info":1}]"#;
+    assert_eq!(reloaded.receive().await, format!(r#"{{"op":"room","topic":"t","state":null,"members":{members}}}"#));
+    sleep(Duration::from_millis(700)).await;
+    other.receive_nothing().await;
+
+    // Without a goodbye, as when the network is gone.
+    drop(reloaded);
+    other.receive_nothing().await;
+    assert_eq!(other.receive().await, left_frame("t", "ada"));
+}
+
+#[tokio::test]
+async fn a_shutdown_does_not_look_as_if_everyone_left() {
+    let config = Config { rejoin_time: Duration::ZERO, ..Config::default() };
+    let (address, app) = start(config).await;
+    let mut members = Vec::new();
+    for n in 0..20 {
+        let mut member = Client::connect(websocket_url(address)).await;
+        member.join("t", &n.to_string(), "1").await;
+        members.push(member);
+    }
+    app.stop.cancel();
+    for (n, member) in members.iter_mut().enumerate() {
+        for _ in n + 1..20 {
+            assert!(member.receive().await.starts_with(r#"{"op":"member""#));
+        }
+        assert_eq!(member.closed().await, Some(1001));
+    }
 }

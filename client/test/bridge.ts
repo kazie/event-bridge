@@ -1,8 +1,9 @@
 import { type ChildProcess, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { createServer } from 'node:net'
+import { type AddressInfo, connect, createServer, type Server, type Socket } from 'node:net'
 import { fileURLToPath } from 'node:url'
-import type { Bridge } from '../src/index.ts'
+import { vi } from 'vitest'
+import type { Bridge, Room } from '../src/index.ts'
 
 const REPOSITORY = fileURLToPath(new URL('../..', import.meta.url))
 
@@ -10,10 +11,13 @@ const REPOSITORY = fileURLToPath(new URL('../..', import.meta.url))
 export class TestBridge {
   private process?: ChildProcess
 
-  private constructor(private readonly port: number) {}
+  private constructor(
+    readonly port: number,
+    private readonly args: string[],
+  ) {}
 
-  static async create(): Promise<TestBridge> {
-    return new TestBridge(await freePort())
+  static async create(...args: string[]): Promise<TestBridge> {
+    return new TestBridge(await freePort(), args)
   }
 
   get url(): string {
@@ -32,6 +36,7 @@ export class TestBridge {
       '127.0.0.1',
       '--port',
       `${this.port}`,
+      ...this.args,
     ]
     const process = spawn('cargo', args, { cwd: REPOSITORY, stdio: ['ignore', 'ignore', 'pipe'] })
     this.process = process
@@ -54,13 +59,65 @@ export class TestBridge {
   }
 }
 
+/** A network between a client and the bridge that can lose everything without telling either. */
+export class TestNetwork {
+  private readonly sockets: Socket[] = []
+  private readonly lose: (() => void)[] = []
+
+  private constructor(private readonly server: Server) {}
+
+  static async create(bridge: TestBridge): Promise<TestNetwork> {
+    const network = new TestNetwork(createServer())
+    network.server.on('connection', (near) => {
+      const far = connect(bridge.port, '127.0.0.1')
+      // Only the connections there are now: new ones work.
+      let isLost = false
+      network.lose.push(() => (isLost = true))
+      for (const [from, to] of [
+        [near, far],
+        [far, near],
+      ] as const) {
+        network.sockets.push(from)
+        from.on('data', (data) => isLost || to.write(data))
+        from.on('close', () => isLost || to.destroy())
+        from.on('error', () => {})
+      }
+    })
+    network.server.listen(0, '127.0.0.1')
+    await once(network.server, 'listening')
+    return network
+  }
+
+  get url(): string {
+    return `ws://127.0.0.1:${(this.server.address() as AddressInfo).port}/ws`
+  }
+
+  /** The connections that are open now stay open, but nothing gets through any more. */
+  goSilent(): void {
+    for (const lose of this.lose) lose()
+  }
+
+  close(): void {
+    this.server.close()
+    for (const socket of this.sockets) socket.destroy()
+  }
+}
+
 async function freePort(): Promise<number> {
   const server = createServer().listen(0, '127.0.0.1')
   await once(server, 'listening')
-  const { port } = server.address() as { port: number }
+  const { port } = server.address() as AddressInfo
   server.close()
   await once(server, 'close')
   return port
+}
+
+/** Node has no page, so this stands in for one until `vi.unstubAllGlobals()`. */
+export function stubPage(visibilityState: 'visible' | 'hidden') {
+  const page = Object.assign(new EventTarget(), { visibilityState })
+  vi.stubGlobal('window', page)
+  vi.stubGlobal('document', page)
+  return page
 }
 
 /** A topic that no other test, and no earlier run, has used: a bridge counts for as long as it runs. */
@@ -82,12 +139,28 @@ export async function opened(bridge: Bridge): Promise<void> {
 /** Returns once the bridge has handled everything this client sent, and the client everything sent to it by then. */
 export async function settled(bridge: Bridge): Promise<void> {
   await opened(bridge)
-  const topic = uniqueTopic()
+  // Twice: topics have no order between them, so the first time may overtake what another topic has waiting. That has
+  // long been sent by the time the bridge hears from us again.
+  for (let i = 0; i < 2; i++) {
+    const topic = uniqueTopic()
+    await new Promise<void>((resolve) => {
+      const off = bridge.subscribe(topic, () => {
+        off()
+        resolve()
+      })
+      bridge.publish(topic, 'settled')
+    })
+  }
+}
+
+/** Returns once `room` is as the bridge says. */
+export async function entered(room: Room): Promise<void> {
+  if (room.ready) return
   await new Promise<void>((resolve) => {
-    const off = bridge.subscribe(topic, () => {
+    const off = room.onChange(() => {
+      if (!room.ready) return
       off()
       resolve()
     })
-    bridge.publish(topic, 'settled')
   })
 }

@@ -1,11 +1,13 @@
 // `just load ws://localhost:8080/ws`: rooms full of people who all publish once a second, as a k6 script. When the
-// bridge is restarted meanwhile, everybody has to come back.
+// bridge is restarted meanwhile, everybody has to come back. With `--env ROOMS=yes` they join, and what they publish is
+// the room's state.
 import { check } from 'k6'
 import { Counter, Rate, Trend } from 'k6/metrics'
 import { WebSocket } from 'k6/websockets'
 
 const PEOPLE = Number(__ENV.PEOPLE || 1000)
 const ROOM_SIZE = 10
+const ROOMS = __ENV.ROOMS === 'yes'
 const SECONDS = Number(__ENV.SECONDS || 30)
 const RAMP_UP_SECONDS = 5
 
@@ -50,10 +52,12 @@ export default function ({ run }) {
     socket.onopen = () => {
       if (lostAt) reconnect.add(Date.now() - lostAt)
       lostAt = 0
-      socket.send(JSON.stringify({ op: 'subscribe', topic }))
+      const join = { op: 'join', topic, id: `${__VU}`, info: { name: `Player ${__VU}` } }
+      socket.send(JSON.stringify(ROOMS ? join : { op: 'subscribe', topic }))
     }
     socket.onmessage = ({ data }) => {
       const frame = JSON.parse(data)
+      if (frame.op !== 'message') return
       delivery.add(Date.now() - frame.data.at)
       inOrder.add(lastSeq === 0 || frame.seq === lastSeq + 1)
       lastSeq = frame.seq
@@ -75,7 +79,7 @@ export default function ({ run }) {
     if (!socket || socket.readyState !== 1) return
     // About as large as a game's state.
     const data = { at: Date.now(), state: 'x'.repeat(500) }
-    socket.send(JSON.stringify({ op: 'publish', topic, data }))
+    socket.send(JSON.stringify({ op: 'publish', topic, data, state: ROOMS }))
     published.add(1)
   }, 1000)
   setTimeout(() => {
