@@ -5,7 +5,7 @@ itself and then subscribes again, using [partysocket](https://github.com/cloudfl
 It depends on no framework.
 
 ```bash
-pnpm add github:kazie/event-bridge#v1.0.0
+pnpm add github:kazie/event-bridge#v1.1.0
 ```
 
 ```ts
