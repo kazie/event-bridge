@@ -5,7 +5,7 @@ itself and then subscribes again, using [partysocket](https://github.com/cloudfl
 It depends on no framework.
 
 ```bash
-pnpm add github:kazie/event-bridge#v1.2.1
+pnpm add github:kazie/event-bridge#v1.3.0
 ```
 
 ```ts
@@ -65,20 +65,28 @@ room.pending // whether a state that we have set is still on its way
 
 const stop = room.onChange(() => {}) // `ready`, `state`, `members` or `gone` has changed
 const off = room.onMessage((data, seq) => {}) // messages, without the changes of the state
-room.onStateRefused(() => {}) // the bridge didn't take the state that we set
+room.onStateRefused((reason) => {}) // the bridge didn't take the state that we set: 'full' or 'too large'
 room.leave()
 ```
 
 - **Everyone sees the same**, in the same order. If two set the state at once, the last one wins, also for the other. So
   `room.state` only changes when the bridge says so, a moment after `setState`. Until then `room.pending` is true, and what
-  arrives is older than ours. So a host that finds another state than its own while nothing is pending can set its own again.
+  arrives is older than ours.
 - **`setState` while the room isn't `ready`** may do nothing. The newest is kept, and sent once the room is `ready`, unless
   the state is no longer the one we last saw: someone else has changed it, or the bridge has lost it in a crash. So right
   after `join` it sets the state of a new room, and leaves one that has a state alone. If a state must not get lost, look
   at `room.state` once the room is `ready`.
+- **What has changed** in `onChange`: compare `room.state` and `room.members` with `!==` to those of last time. They are the
+  same objects until they change. After a lost connection they are new ones, even if nothing has changed.
 - **The host** is up to the game. `room.members[0]` has been there the longest, and is the same for everyone. Someone who
   reloads the page keeps their place, but after the bridge restarts the order is new. So a game that hands the host's role
   on may better keep the host's id in the state, and choose another when that member is gone.
+- **If the host is always the same page**, because only that one has the whole game, its own state is the right one. So when
+  the room becomes `ready` with another state, it sets its own. If another one arrives later while nothing is `pending`, it
+  does so after a few seconds, not at once. One that was refused as `too large` it leaves out until the game has changed it.
+  - Two open tabs of the same host would still replace each other's state every few seconds. Where that can happen, let
+    only one of them be the host, for example with the browser's `navigator.locks`.
+  - Don't do any of this where the role moves on: a page that was away would replace the game that went on without it.
 - **Who is away** are the players in the state who aren't in `members`. It takes over a minute until a phone that
   vanished is gone from there, over two for a page that the browser has frozen, and 5 seconds after closing the page. Give
   them some more time with `expect`, at least 15 seconds: when the bridge restarts, everyone needs up to 10 to be back. The
@@ -86,16 +94,23 @@ room.leave()
 - **After sleep** a page still believes what it knew before, and its timers are overdue. So `ready` is false from the
   first moment until the bridge has answered. Look at it in timers of your own that decide something for everyone. Sleep
   that is too short to tell from a slow page goes unnoticed: up to 20 seconds, or 75 in a hidden page.
+- **Only a lost connection loses messages.** After sleep they all arrive before the room is `ready`. So if a host
+  has to make up for lost ones, such as by opening the buzzers again, it takes note when `bridge.onStatus` says `open`,
+  and does it once the room is `ready`. When `ready` returns without that, it only slept.
 - **Before you `leave()`** after setting a state, such as one that hands the host's role on, look whether the room is `ready`.
   If it isn't, the state is dropped with the room: someone else may have set a newer one that we don't know of yet.
 - **`leave()`** reaches the others a moment later. A host that makes everyone in `members` a player could add us again
   because of a message that we sent just before. If so, call `setInfo(null)` first, and have it look at `info`.
 - `state`, `info` and `data` are `unknown`: anyone can join a room, so check them before use. The state is also stored on
   the bridge for up to two days, so keep secrets out of it, or encrypt them.
-- A state is at most 1 MiB, like any message. States up to 16 KiB have their own space on the bridge, which larger
-  ones can't fill. One that the bridge refuses is not sent again. It leaves a warning in the console and calls
-  `onStateRefused`, so that the host can tell the players. Don't set the same one again there or in `onChange`: one that is
-  too large costs the connection every time. If you also send large messages, it may have been one of those. `join` and `setInfo` throw an error if `info` is over 1 KiB.
+- A state is at most 1 MiB, like any message. States up to 16 KiB have their own space on the bridge, which larger ones
+  can't fill. `info` is at most 1 KiB: `join` and `setInfo` throw an error if it is more.
+- **A state that the bridge refuses** is not sent again. It leaves a warning in the console and calls `onStateRefused`, so
+  that the host can tell the players.
+  - `full`: there is no space for it now. Try again after ten seconds or so, with the state that the game has by then.
+  - `too large`: something that we sent was over the limit: this state, or another one or a message from the same moment.
+    Don't set the same one again, neither there nor in `onChange` once the room is `ready` again: it costs the connection
+    every time.
 - A topic is either joined or subscribed to. Doing both, or joining twice, throws an error.
 
 ## The time

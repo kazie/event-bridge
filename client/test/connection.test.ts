@@ -168,7 +168,7 @@ describe.skipIf(process.env.BRIDGE_URL)('a connection', () => {
     expect(statuses).toEqual(['connecting', 'open'])
     expect(room.state).toBe('fits')
     expect(room.pending).toBe(false)
-    expect(onRefused).toHaveBeenCalledOnce()
+    expect(onRefused.mock.calls).toEqual([['too large']])
     expect(warn.mock.calls).toEqual([[expect.stringContaining('(1009)')]])
   })
 })

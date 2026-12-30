@@ -198,7 +198,7 @@ describe('a page that slept', () => {
     // A bridge from before 1.2.0.
     room.setState('too large')
     socket.deliver({ op: 'error', message: 'Too much state' })
-    expect([onRefused.mock.calls.length, room.pending]).toEqual([2, false])
+    expect([onRefused.mock.calls, room.pending]).toEqual([[['full'], ['full']], false])
   })
 })
 

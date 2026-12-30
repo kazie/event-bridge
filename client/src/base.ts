@@ -1,7 +1,14 @@
 import { Callbacks } from './callbacks.ts'
 import { type ClientFrame, isName, type ServerFrame, TOO_MUCH_STATE } from './protocol.ts'
 import { ClientRoom, type RoomClient, toMember } from './room.ts'
-import type { Bridge, ConnectionStatus, MessageHandler, PublishOptions, Room } from './types.ts'
+import type {
+  Bridge,
+  ConnectionStatus,
+  MessageHandler,
+  PublishOptions,
+  Room,
+  StateRefusal,
+} from './types.ts'
 
 /** Messages kept while disconnected. Beyond that the oldest are dropped. */
 const MAX_QUEUED = 100
@@ -112,16 +119,16 @@ export abstract class BaseClient implements Bridge {
   }
 
   /** The bridge has refused something that may have been a state. It doesn't say what. */
-  protected refusedState(): void {
-    for (const room of this.rooms.values()) room.giveUpSent()
+  protected refusedState(reason: StateRefusal): void {
+    for (const room of this.rooms.values()) room.giveUpSent(reason)
   }
 
   protected receive(frame: ServerFrame): void {
     if (frame.op === 'error') {
       if (frame.message === TOO_MUCH_STATE) {
         // A bridge from before 1.2.0 doesn't say which topic it was.
-        if (frame.topic === undefined) this.refusedState()
-        else this.rooms.get(frame.topic)?.giveUpFirst()
+        if (frame.topic === undefined) this.refusedState('full')
+        else this.rooms.get(frame.topic)?.giveUpFirst('full')
       }
       return this.warn(frame.message)
     }

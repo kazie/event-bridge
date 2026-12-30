@@ -195,7 +195,7 @@ it('MemoryHub refuses states while it is full, as the bridge does', async () => 
   room.setState(2)
   await settled(client)
   expect([room.state, room.pending]).toEqual([1, false])
-  expect(onRefused).toHaveBeenCalledOnce()
+  expect(onRefused.mock.calls).toEqual([['full']])
   expect(warn.mock.calls).toEqual([['[event-bridge] Too much state']])
   room.setState(null)
   hub.isFull = false

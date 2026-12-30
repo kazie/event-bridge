@@ -336,14 +336,14 @@ describe.each<[string, () => Bridge]>([
     const client = await connect()
     const other = await connect()
     const room = client.join(topic, { id: 'one', info: 1 })
-    const seen: unknown[] = []
+    const seen: [ready: boolean, state: unknown, members: unknown][] = []
     room.onChange(() => seen.push([room.ready, room.state, room.members]))
     await settled(client)
     const peer = other.join(topic, { id: 'two', info: { seat: 1 } })
     peer.setInfo({ seat: 1 })
     peer.setInfo({ seat: 2 })
     await settled(other)
-    peer.setState('on')
+    peer.setState({ on: true })
     peer.send('a message')
     peer.leave()
     await settled(other)
@@ -353,9 +353,12 @@ describe.each<[string, () => Bridge]>([
       [true, null, [one]],
       [true, null, [one, { id: 'two', info: { seat: 1 } }]],
       [true, null, [one, { id: 'two', info: { seat: 2 } }]],
-      [true, 'on', [one, { id: 'two', info: { seat: 2 } }]],
-      [true, 'on', [one]],
+      [true, { on: true }, [one, { id: 'two', info: { seat: 2 } }]],
+      [true, { on: true }, [one]],
     ])
+    // What hasn't changed is the same object, for games that compare.
+    expect(seen[3]![2]).toBe(seen[2]![2])
+    expect(seen[4]![1]).toBe(seen[3]![1])
   })
 
   it('delivers messages in a room, in order with the changes of its state', async () => {

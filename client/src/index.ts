@@ -97,7 +97,7 @@ export class BridgeClient extends BaseClient {
       this.stopPinging()
       // The bridge always gives one, networks never do.
       if (reason) this.warn(`connection closed: ${reason} (${code})`)
-      if (code === TOO_LARGE) this.refusedState()
+      if (code === TOO_LARGE) this.refusedState('too large')
       this.disconnected()
     }
     socket.onmessage = (event) => {

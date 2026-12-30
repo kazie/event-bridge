@@ -87,13 +87,13 @@ describe('after a lost connection', () => {
 
   it('does not send again what may have been too large, but what was set after that', () => {
     room.setState({ round: 1 })
-    room.giveUpSent()
+    room.giveUpSent('too large')
     lose()
     comeBack({ round: 0 })
     expect(states).toEqual([])
 
     room.setState({ round: 1 })
-    room.giveUpSent()
+    room.giveUpSent('too large')
     lose()
     room.setState({ round: 2 })
     comeBack({ round: 0 })
@@ -112,15 +112,15 @@ describe('after a lost connection', () => {
   it('tells of a refusal only while a state is on its way', () => {
     const listener = vi.fn(() => expect(room.pending).toBe(false))
     const off = room.onStateRefused(listener)
-    room.giveUpSent()
+    room.giveUpSent('full')
     expect(listener).not.toHaveBeenCalled()
     room.setState({ round: 1 })
-    room.giveUpSent()
-    room.giveUpSent()
-    expect(listener).toHaveBeenCalledOnce()
+    room.giveUpSent('full')
+    room.giveUpSent('full')
+    expect(listener.mock.calls).toEqual([['full']])
     off()
     room.setState({ round: 1 })
-    room.giveUpSent()
+    room.giveUpSent('full')
     expect(listener).toHaveBeenCalledOnce()
   })
 

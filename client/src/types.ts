@@ -14,6 +14,12 @@ export interface PublishOptions {
  */
 export type MessageHandler = (data: unknown, seq: number) => void
 
+/**
+ * Why the bridge refused a state. `full`: it has no space for it now, but may later. `too large`: something that we sent
+ * was over the limit for a message, most likely this state, which then never fits.
+ */
+export type StateRefusal = 'full' | 'too large'
+
 /** Someone in a room. */
 export interface Member {
   /** Clients that join with the same id are one member, such as two tabs, or a tab before and after a reload. */
@@ -30,9 +36,12 @@ export interface Room {
    * page or the device slept for more than a moment, not before the bridge has answered again.
    */
   readonly ready: boolean
-  /** The latest that anyone has set, or `null`. */
+  /** The latest that anyone has set, or `null`. The same object until the next arrives, or we reconnect. */
   readonly state: unknown
-  /** Including ourselves, in the order they joined, which is the same for everyone. Another array at every change. */
+  /**
+   * Including ourselves, in the order they joined, which is the same for everyone. The same array until someone changes,
+   * or we reconnect.
+   */
   readonly members: readonly Member[]
   /**
    * Those we `expect` who have been missing from `members` for too long. Another set at every change. Nobody is while
@@ -66,11 +75,10 @@ export interface Room {
   /** Called when `ready`, `state`, `members` or `gone` has changed. Returns a function that removes the listener. */
   onChange(listener: () => void): () => void
   /**
-   * Called when the bridge has refused a state of ours, because it is full or the state too large. It isn't sent again. If
-   * something was too large, it may also have been a message sent at the same time, and all states on their way are given
-   * up. Returns a function that removes the listener.
+   * Called when the bridge has refused a state of ours. It isn't sent again. After `too large`, all states on their way
+   * are given up, because the bridge doesn't say what it was. Returns a function that removes the listener.
    */
-  onStateRefused(listener: () => void): () => void
+  onStateRefused(listener: (reason: StateRefusal) => void): () => void
   /** Drops a state that is still kept because the room isn't `ready`. */
   leave(): void
 }

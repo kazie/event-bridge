@@ -1,7 +1,7 @@
 import { Absence } from './absence.ts'
 import { Callbacks } from './callbacks.ts'
 import { type ClientFrame, isName, MAX_INFO_BYTES, type TopicFrame } from './protocol.ts'
-import type { Member, MessageHandler, PublishOptions, Room } from './types.ts'
+import type { Member, MessageHandler, PublishOptions, Room, StateRefusal } from './types.ts'
 
 /** What a room needs of its client. `send` and `publish` return whether it was sent now. */
 export interface RoomClient {
@@ -39,7 +39,7 @@ export class ClientRoom implements Room {
   private hasLeft = false
   private readonly messageHandlers = new Callbacks<[data: unknown, seq: number]>()
   private readonly changeListeners = new Callbacks<[]>()
-  private readonly refusedListeners = new Callbacks<[]>()
+  private readonly refusedListeners = new Callbacks<[StateRefusal]>()
   private readonly absence = new Absence(
     () => this.ready,
     (then) => this.client.catchUp(then),
@@ -125,7 +125,7 @@ export class ClientRoom implements Room {
     return () => void remove()
   }
 
-  onStateRefused(listener: () => void): () => void {
+  onStateRefused(listener: (reason: StateRefusal) => void): () => void {
     const remove = this.refusedListeners.add(listener)
     return () => void remove()
   }
@@ -157,15 +157,15 @@ export class ClientRoom implements Room {
    * The bridge has refused one of them. Sent again, one that is too large would cost us every new connection too, and
    * any could replace what others have set by then.
    */
-  giveUpSent(): void {
+  giveUpSent(reason: StateRefusal): void {
     if (this.sent.length === 0) return
     this.sent = []
-    this.refusedListeners.call([], () => this.hasLeft)
+    this.refusedListeners.call([reason], () => this.hasLeft)
   }
 
   /** The bridge has refused the first of them: those before it have come back already. */
-  giveUpFirst(): void {
-    if (this.sent.shift() !== undefined) this.refusedListeners.call([], () => this.hasLeft)
+  giveUpFirst(reason: StateRefusal): void {
+    if (this.sent.shift() !== undefined) this.refusedListeners.call([reason], () => this.hasLeft)
   }
 
   receive(frame: TopicFrame): void {
