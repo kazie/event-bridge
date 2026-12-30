@@ -1,0 +1,145 @@
+import { Callbacks } from './callbacks.js';
+import { isName, TOO_MUCH_STATE } from './protocol.js';
+import { ClientRoom, toMember } from './room.js';
+/** Messages kept while disconnected. Beyond that the oldest are dropped. */
+const MAX_QUEUED = 100;
+/** What a client of the bridge does, however its frames get there. */
+export class BaseClient {
+    status;
+    handlers = new Map();
+    rooms = new Map();
+    statusListeners = new Callbacks();
+    queue = [];
+    constructor(status) {
+        this.status = status;
+    }
+    close() {
+        for (const room of this.rooms.values())
+            room.leave();
+        this.queue = [];
+        this.disconnect();
+        this.setStatus('closed');
+    }
+    /** The returned function takes back this call, even if the same handler was also given in another. */
+    subscribe(topic, handler) {
+        if (this.rooms.has(topic))
+            throw new Error('This topic is joined: use its room');
+        const handlers = this.handlers.get(topic) ?? new Callbacks();
+        this.handlers.set(topic, handlers);
+        const remove = handlers.add(handler);
+        if (handlers.size === 1)
+            this.send({ op: 'subscribe', topic });
+        return () => {
+            if (!remove() || handlers.size > 0)
+                return;
+            this.handlers.delete(topic);
+            this.send({ op: 'unsubscribe', topic });
+        };
+    }
+    publish(topic, data, options = {}) {
+        return this.send({ op: 'publish', topic, data, echo: options.echo }, !options.volatile);
+    }
+    join(topic, member) {
+        if (this.rooms.has(topic))
+            throw new Error('This topic is already joined');
+        if (this.handlers.has(topic))
+            throw new Error('This topic is already subscribed to');
+        if (!isName(topic)) {
+            throw new Error('Invalid topic: it is blank, over 256 characters or no valid text');
+        }
+        const client = {
+            send: (frame) => this.send(frame),
+            publish: (...message) => this.publish(...message),
+            isAwake: () => this.isAwake(),
+            forget: () => this.rooms.delete(topic),
+        };
+        const room = new ClientRoom(topic, toMember(member.id, member.info), client);
+        this.rooms.set(topic, room);
+        return room;
+    }
+    onStatus(listener) {
+        const remove = this.statusListeners.add(listener);
+        return () => void remove();
+    }
+    /**
+     * Returns whether the frame was sent now. If not, `keep` asks to send it later. Subscriptions and rooms need no
+     * keeping: `connected` catches up on them.
+     */
+    send(frame, keep = false) {
+        if (this.status === 'closed')
+            return false;
+        // JSON right away: the caller may change the data before it is delivered.
+        const text = JSON.stringify(frame);
+        if (this.transmit(text))
+            return true;
+        if (keep) {
+            this.queue.push(text);
+            if (this.queue.length > MAX_QUEUED)
+                this.queue.shift();
+        }
+        return false;
+    }
+    /** There is a connection, the first or a new one. */
+    connected() {
+        for (const topic of this.handlers.keys())
+            this.send({ op: 'subscribe', topic });
+        for (const room of this.rooms.values())
+            room.join();
+        for (const text of this.queue)
+            this.transmit(text);
+        this.queue = [];
+        this.setStatus('open');
+    }
+    disconnected() {
+        this.setStatus('connecting');
+    }
+    /** We have slept: others may have come and gone. Until `awake`, `isAwake()` is false. */
+    asleep() {
+        for (const room of this.rooms.values())
+            room.asleep();
+    }
+    /** What happened in our sleep has arrived. */
+    awake() {
+        for (const room of this.rooms.values())
+            room.awake();
+    }
+    /** The bridge has refused something that may have been a state. It doesn't say what. */
+    refusedState() {
+        for (const room of this.rooms.values())
+            room.giveUpSent();
+    }
+    receive(frame) {
+        if (frame.op === 'error') {
+            if (frame.message === TOO_MUCH_STATE) {
+                // A bridge from before 1.2.0 doesn't say which topic it was.
+                if (frame.topic === undefined)
+                    this.refusedState();
+                else
+                    this.rooms.get(frame.topic)?.giveUpFirst();
+            }
+            return this.warn(frame.message);
+        }
+        if (!('topic' in frame))
+            return;
+        const room = this.rooms.get(frame.topic);
+        if (room)
+            return room.receive(frame);
+        if (frame.op !== 'message')
+            return;
+        const isOver = () => this.status === 'closed';
+        this.handlers.get(frame.topic)?.call([frame.data, frame.seq], isOver);
+    }
+    setStatus(status) {
+        if (this.status === status)
+            return;
+        this.status = status;
+        if (status === 'connecting') {
+            for (const room of this.rooms.values())
+                room.disconnected();
+        }
+        this.statusListeners.call([status], () => this.status !== status);
+    }
+    warn(message) {
+        console.warn(`[event-bridge] ${message}`);
+    }
+}
