@@ -540,6 +540,8 @@ describe.each<[string, () => Bridge]>([
       expect(() => client.join(invalid, { id: 'one' })).toThrow('Invalid topic')
     }
     const room = client.join(topic, { id: 'x'.repeat(256), info: largest })
+    // Over another connection, so it could be first otherwise.
+    await entered(room)
     const seen = other.join(topic, { id: 'other' })
     expect(() => room.setInfo(tooLarge)).toThrow('Invalid member')
     await settled(client)
