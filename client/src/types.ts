@@ -25,12 +25,25 @@ export interface Member {
 /** A topic with a state that everyone shares, and a list of who is there. */
 export interface Room {
   readonly topic: string
-  /** Whether `state` and `members` are current: not before the bridge has answered, or while disconnected. */
+  /**
+   * Whether `state` and `members` are current: not before the bridge has answered, or while disconnected. After the
+   * page or the device slept for more than a moment, not before the bridge has answered again.
+   */
   readonly ready: boolean
   /** The latest that anyone has set, or `null`. */
   readonly state: unknown
   /** Including ourselves, in the order they joined, which is the same for everyone. Another array at every change. */
   readonly members: readonly Member[]
+  /**
+   * Those we `expect` who have been missing from `members` for too long. Another set at every change. Nobody is while
+   * the room isn't `ready`, and when it is again, the wait starts over.
+   */
+  readonly gone: ReadonlySet<string>
+  /**
+   * Whether a state that we have set is still on its way, and `state` one from before it. It ends when that comes back
+   * or is refused, or turns out to be no longer wanted, see `setState`.
+   */
+  readonly pending: boolean
   /**
    * Sets the state for everyone, now and later; the last one wins. Our own `state` changes when it comes back from the
    * bridge, so that everyone sees the same order. `null` clears it.
@@ -39,14 +52,25 @@ export interface Room {
    * right after joining, this sets the state of a new room, and leaves a room that has one alone.
    */
   setState(state: unknown): void
+  /**
+   * Who should be here, such as all players in the state, instead of those given before. Those missing for `patience` ms
+   * are `gone`, until they are back. With another `patience` than before, the waits start over.
+   */
+  expect(ids: Iterable<string>, patience: number): void
   /** Changes what the others know about us. Throws if it is over 1 KiB. */
   setInfo(info: unknown): void
   /** Publishes a message to the room. Returns whether it was sent now, rather than kept for later or dropped. */
   send(data: unknown, options?: PublishOptions): boolean
   /** Messages, without the changes of the state. Returns a function that removes the handler. */
   onMessage(handler: MessageHandler): () => void
-  /** Called when `ready`, `state` or `members` has changed. Returns a function that removes the listener. */
+  /** Called when `ready`, `state`, `members` or `gone` has changed. Returns a function that removes the listener. */
   onChange(listener: () => void): () => void
+  /**
+   * Called when the bridge has refused a state of ours, because it is full or the state too large. It isn't sent again. If
+   * something was too large, it may also have been a message sent at the same time, and all states on their way are given
+   * up. Returns a function that removes the listener.
+   */
+  onStateRefused(listener: () => void): () => void
   leave(): void
 }
 

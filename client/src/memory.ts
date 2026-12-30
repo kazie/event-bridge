@@ -1,6 +1,12 @@
 import { BaseClient } from './base.ts'
 import { deviceTime } from './clock.ts'
-import { type ClientFrame, isName, MAX_TOPICS, type ServerFrame } from './protocol.ts'
+import {
+  type ClientFrame,
+  isName,
+  MAX_TOPICS,
+  type ServerFrame,
+  TOO_MUCH_STATE,
+} from './protocol.ts'
 import type { Bridge, Member } from './types.ts'
 
 type PublishFrame = Extract<ClientFrame, { op: 'publish' }>
@@ -27,6 +33,8 @@ interface Presence {
  * a real bridge do.
  */
 export class MemoryHub {
+  /** As when the bridge has no space for more states: it refuses them, until this is `false` again. */
+  isFull = false
   private isRunning = true
   private readonly clients = new Set<MemoryClient>()
   private readonly connections = new Set<Connection>()
@@ -67,6 +75,24 @@ export class MemoryHub {
     }
   }
 
+  /**
+   * As when this client's page or device sleeps: its rooms aren't `ready`, and nothing arrives until `wake()`. Its timers
+   * still run, as overdue ones do before anything else after sleep.
+   */
+  sleep(client: Bridge): void {
+    this.find(client).sleep()
+  }
+
+  /** What has happened meanwhile arrives, and then its rooms are `ready` again. */
+  wake(client: Bridge): void {
+    this.find(client).wake()
+  }
+
+  private find(client: Bridge): MemoryClient {
+    for (const known of this.clients) if (known === client) return known
+    throw new Error('This is no client of this hub, or it is closed')
+  }
+
   private connect(client: MemoryClient): void {
     const connection = new Connection(client)
     this.connections.add(connection)
@@ -82,6 +108,9 @@ export class MemoryHub {
     if (!isName(topic)) return refuse('Invalid topic')
     switch (frame.op) {
       case 'publish':
+        if (frame.state && this.isFull && frame.data !== null) {
+          return sender.send({ op: 'error', message: TOO_MUCH_STATE, topic })
+        }
         return this.publish(frame, frame.echo === false ? sender : null)
       case 'unsubscribe':
         sender.topics.delete(topic)
@@ -145,6 +174,8 @@ export class MemoryHub {
 
 class MemoryClient extends BaseClient {
   private connection?: Connection
+  /** While we sleep: what has arrived since. */
+  private missed?: ServerFrame[]
   readonly clockError = 0
 
   constructor(
@@ -165,17 +196,40 @@ class MemoryClient extends BaseClient {
 
   lose(): void {
     this.connection = undefined
+    this.missed = undefined
     this.disconnected()
+  }
+
+  sleep(): void {
+    if (!this.connection || this.missed) return
+    this.missed = []
+    this.asleep()
+  }
+
+  wake(): void {
+    const { connection } = this
+    // One's listener may have us closed.
+    for (const frame of this.missed ?? []) if (this.connection === connection) this.receive(frame)
+    if (!this.missed) return
+    this.missed = undefined
+    this.awake()
+  }
+
+  protected isAwake(): boolean {
+    return !this.missed
   }
 
   protected disconnect(): void {
     this.forget(this.connection)
     this.connection = undefined
+    this.missed = undefined
   }
 
   /** Not what was still on its way over a connection that is gone. */
   deliver(connection: Connection, frame: ServerFrame): void {
-    if (this.connection === connection) this.receive(frame)
+    if (this.connection !== connection) return
+    if (this.missed) this.missed.push(frame)
+    else this.receive(frame)
   }
 
   protected transmit(frame: string): boolean {

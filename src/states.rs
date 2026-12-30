@@ -80,7 +80,7 @@ impl States {
             let size = Size::of(data);
             self.retain(|topic, state| is_in_use(topic) || Size::of(&state.data) != size);
             if !self.fits(topic, data) {
-                return Err(FrameError::TooMuchState);
+                return Err(FrameError::TooMuchState(topic.clone()));
             }
         }
         self.set(topic, state);

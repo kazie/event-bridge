@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ClientRoom } from '../src/room.ts'
 
 // What becomes of a state that was on its way when the connection was lost.
 
 let isConnected: boolean
+let isAwake: boolean
 let states: unknown[]
 let room: ClientRoom
 
@@ -13,6 +14,7 @@ const client = {
     return isConnected
   },
   publish: () => false,
+  isAwake: () => isAwake,
   forget() {},
 }
 
@@ -32,7 +34,7 @@ function comeBack(state: unknown): void {
 }
 
 beforeEach(() => {
-  isConnected = true
+  isConnected = isAwake = true
   states = []
   room = new ClientRoom('t', { id: 'host', info: null }, client)
   enter({ round: 0 })
@@ -106,6 +108,21 @@ describe('after a lost connection', () => {
     expect(states).toEqual([{ round: 5 }])
   })
 
+  it('tells of a refusal only while a state is on its way', () => {
+    const listener = vi.fn(() => expect(room.pending).toBe(false))
+    const off = room.onStateRefused(listener)
+    room.giveUpSent()
+    expect(listener).not.toHaveBeenCalled()
+    room.setState({ round: 1 })
+    room.giveUpSent()
+    room.giveUpSent()
+    expect(listener).toHaveBeenCalledOnce()
+    off()
+    room.setState({ round: 1 })
+    room.giveUpSent()
+    expect(listener).toHaveBeenCalledOnce()
+  })
+
   it('still knows which are ours after some came back, and others in between', () => {
     room.setState({ round: 1 })
     room.setState({ round: 2 })
@@ -115,6 +132,48 @@ describe('after a lost connection', () => {
     lose()
     comeBack({ round: 2 })
     expect(states).toEqual([{ round: 3 }])
+  })
+})
+
+describe('after sleep', () => {
+  const sleep = () => {
+    isAwake = false
+    room.asleep()
+  }
+  const wake = () => {
+    isAwake = true
+    room.awake()
+  }
+
+  it.each([
+    ['nobody has set another', () => {}, [{ round: 2 }]],
+    ['one of ours arrives late', () => arrive({ round: 1 }), [{ round: 2 }]],
+    ['someone else has set another', () => arrive({ round: 9 }), []],
+    ['the room has it already', () => (arrive({ round: 1 }), arrive({ round: 2 })), []],
+  ])('sends the newest set before the bridge answered, if %s', (_, meanwhile, sent) => {
+    room.setState({ round: 1 })
+    states = []
+    sleep()
+    room.setState({ round: 5 })
+    room.setState({ round: 2 })
+    meanwhile()
+    expect(states).toEqual([])
+    wake()
+    expect(states).toEqual(sent)
+    // Only once.
+    sleep()
+    wake()
+    expect(states).toEqual(sent)
+  })
+
+  it('sends it after all if the connection turned out to be dead', () => {
+    sleep()
+    room.setState({ round: 2 })
+    lose()
+    isAwake = true
+    expect(room.pending).toBe(true)
+    comeBack({ round: 0 })
+    expect(states).toEqual([{ round: 2 }])
   })
 })
 

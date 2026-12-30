@@ -12,17 +12,18 @@ export abstract class BaseClient implements Bridge {
   private readonly rooms = new Map<string, ClientRoom>()
   private readonly statusListeners = new Callbacks<[ConnectionStatus]>()
   private queue: string[] = []
-
   protected constructor(public status: ConnectionStatus) {}
 
   /** Returns whether there was a connection to send it over. */
   protected abstract transmit(frame: string): boolean
   protected abstract disconnect(): void
+  /** Whether nothing can have passed us by in our sleep. */
+  protected abstract isAwake(): boolean
   abstract now(): number
   abstract readonly clockError: number
 
   close(): void {
-    for (const room of [...this.rooms.values()]) room.leave()
+    for (const room of this.rooms.values()) room.leave()
     this.queue = []
     this.disconnect()
     this.setStatus('closed')
@@ -55,6 +56,7 @@ export abstract class BaseClient implements Bridge {
     const client: RoomClient = {
       send: (frame) => this.send(frame),
       publish: (...message) => this.publish(...message),
+      isAwake: () => this.isAwake(),
       forget: () => this.rooms.delete(topic),
     }
     const room = new ClientRoom(topic, toMember(member.id, member.info), client)
@@ -96,14 +98,28 @@ export abstract class BaseClient implements Bridge {
     this.setStatus('connecting')
   }
 
-  /** The bridge has refused something that may have been a state. It doesn't say which. */
+  /** We have slept: others may have come and gone. Until `awake`, `isAwake()` is false. */
+  protected asleep(): void {
+    for (const room of this.rooms.values()) room.asleep()
+  }
+
+  /** What happened in our sleep has arrived. */
+  protected awake(): void {
+    for (const room of this.rooms.values()) room.awake()
+  }
+
+  /** The bridge has refused something that may have been a state. It doesn't say what. */
   protected refusedState(): void {
     for (const room of this.rooms.values()) room.giveUpSent()
   }
 
   protected receive(frame: ServerFrame): void {
     if (frame.op === 'error') {
-      if (frame.message === TOO_MUCH_STATE) this.refusedState()
+      if (frame.message === TOO_MUCH_STATE) {
+        // A bridge from before 1.2.0 doesn't say which topic it was.
+        if (frame.topic === undefined) this.refusedState()
+        else this.rooms.get(frame.topic)?.giveUpFirst()
+      }
       return this.warn(frame.message)
     }
     if (!('topic' in frame)) return
@@ -118,7 +134,7 @@ export abstract class BaseClient implements Bridge {
     if (this.status === status) return
     this.status = status
     if (status === 'connecting') {
-      for (const room of [...this.rooms.values()]) room.disconnected()
+      for (const room of this.rooms.values()) room.disconnected()
     }
     this.statusListeners.call([status], () => this.status !== status)
   }

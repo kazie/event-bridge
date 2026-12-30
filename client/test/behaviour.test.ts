@@ -416,6 +416,59 @@ describe.each<[string, () => Bridge]>([
     await vi.waitFor(() => expect(ids(room)).toEqual(['watcher']), 1000)
   })
 
+  it('says whether a state of ours is still on its way', async () => {
+    const topic = uniqueTopic()
+    const [client, other] = [await connect(), await connect()]
+    const room = client.join(topic, { id: 'one' })
+    const others = other.join(topic, { id: 'other' })
+    room.setState(1)
+    expect(room.pending).toBe(true)
+    await Promise.all([entered(room), entered(others)])
+    const seen: unknown[] = []
+    room.onChange(() => seen.push([room.state, room.pending]))
+    others.setState('theirs')
+    await settled(other)
+    await settled(client)
+    expect(room.pending).toBe(false)
+    seen.length = 0
+    room.setState(2)
+    room.setState(3)
+    expect(room.pending).toBe(true)
+    await settled(client)
+    expect(seen).toEqual([
+      [2, true],
+      [3, false],
+    ])
+  })
+
+  it('tells who has been missing for too long, until they are back', async () => {
+    const topic = uniqueTopic()
+    const [client, other] = [await connect(), await connect()]
+    const room = client.join(topic, { id: 'one' })
+    const seen: string[][] = []
+    room.onChange(() => seen.push([...room.gone]))
+    room.expect(['one', 'other', 'never'], 100)
+    expect(room.gone.size).toBe(0)
+    const others = other.join(topic, { id: 'other' })
+    await entered(others)
+    await vi.waitFor(() => expect([...room.gone]).toEqual(['never']))
+    others.leave()
+    await vi.waitFor(() => expect([...room.gone]).toEqual(['never', 'other']))
+    // It was a change, and told as one.
+    expect(seen.at(-1)).toEqual(['never', 'other'])
+    const { gone } = room
+    room.expect(['one', 'other'], 100)
+    expect([...room.gone]).toEqual(['other'])
+    expect([...gone]).toEqual(['never', 'other'])
+
+    const again = other.join(topic, { id: 'other' })
+    await vi.waitFor(() => expect(room.gone.size).toBe(0))
+    again.leave()
+    await vi.waitFor(() => expect(room.gone.size).toBe(1))
+    room.leave()
+    expect(room.gone.size).toBe(0)
+  })
+
   it('is done with a room after leave(), and can join again', async () => {
     const topic = uniqueTopic()
     const client = await connect()

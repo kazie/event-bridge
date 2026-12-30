@@ -49,7 +49,7 @@ impl Member {
 }
 
 /// Why a client's frame was refused, worded as the client is told.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FrameError {
     #[error("Malformed message")]
     Malformed,
@@ -60,7 +60,7 @@ pub enum FrameError {
     #[error("Invalid member")]
     InvalidMember,
     #[error("Too much state")]
-    TooMuchState,
+    TooMuchState(Topic),
 }
 
 /// A frame from a client.
@@ -71,7 +71,10 @@ pub enum ClientFrame<'a> {
     Publish(Publish<'a>),
     /// Subscribes, and lists the client as a member of the topic's room. Again, to change its info.
     Join(Topic, Member),
-    Ping,
+    Ping {
+        /// Whether the client promises to go on with them, so that we may take it for gone when they stop.
+        regular: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -131,6 +134,12 @@ pub fn parse(text: &str) -> Result<ClientFrame<'_>, FrameError> {
         info: Option<&'a RawValue>,
     }
 
+    #[derive(Deserialize)]
+    struct Pinging {
+        #[serde(default)]
+        regular: bool,
+    }
+
     // serde would also fill the structs from an array.
     if !text.trim_start().starts_with('{') {
         return Err(FrameError::Malformed);
@@ -146,7 +155,10 @@ pub fn parse(text: &str) -> Result<ClientFrame<'_>, FrameError> {
             let Joining { topic, id, info } = fields(text)?;
             Ok(ClientFrame::Join(Topic::new(&topic)?, Member::new(&id, info.unwrap_or(RawValue::NULL))?))
         }
-        Op::Ping => Ok(ClientFrame::Ping),
+        Op::Ping => {
+            let Pinging { regular } = fields(text)?;
+            Ok(ClientFrame::Ping { regular })
+        }
     }
 }
 
@@ -198,6 +210,9 @@ pub enum ServerFrame<'a> {
     },
     Error {
         message: String,
+        /// Only where the one who gets it has to know which.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        topic: Option<Topic>,
     },
 }
 
@@ -209,7 +224,9 @@ impl ServerFrame<'_> {
 
 impl From<FrameError> for ServerFrame<'_> {
     fn from(error: FrameError) -> Self {
-        Self::Error { message: error.to_string() }
+        let message = error.to_string();
+        let topic = if let FrameError::TooMuchState(topic) = error { Some(topic) } else { None };
+        Self::Error { message, topic }
     }
 }
 
@@ -316,6 +333,8 @@ mod tests {
     fn errors_name_the_reason() {
         let frame = ServerFrame::from(FrameError::InvalidTopic).encode();
         assert_eq!(frame, r#"{"op":"error","message":"Invalid topic"}"#);
+        let frame = ServerFrame::from(FrameError::TooMuchState(Topic::new("t").unwrap())).encode();
+        assert_eq!(frame, r#"{"op":"error","message":"Too much state","topic":"t"}"#);
     }
 
     fn any_json() -> impl Strategy<Value = Value> {

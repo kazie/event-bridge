@@ -9,7 +9,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 
-use crate::client::{Client, PATIENCE, join_frame, left_frame, start, state_frame, unique_topic, websocket_url};
+use crate::client::{
+    Client, PATIENCE, join_frame, left_frame, member_frame, start, state_frame, unique_topic, websocket_url,
+};
 
 async fn start_and_connect(config: Config) -> (Client, SocketAddr) {
     let (address, _app) = start(config).await;
@@ -40,6 +42,48 @@ async fn drops_clients_that_stop_answering_pings() {
         code = responsive.closed() => panic!("dropped a client that answers: {code:?}"),
     }
     responsive.settle().await;
+}
+
+#[tokio::test]
+async fn drops_members_whose_page_stops_sending_pings() {
+    let quick = Duration::from_millis(100);
+    let config =
+        Config { ping_period: quick, page_timeout: 3 * quick, rejoin_time: Duration::ZERO, ..Config::default() };
+    let (mut watcher, address) = start_and_connect(config).await;
+    watcher.join("t", "watcher", "1").await;
+    // Only wants to know the time.
+    watcher.ping(false).await;
+    let mut subscriber = Client::connect(websocket_url(address)).await;
+    subscriber.subscribe("t").await;
+    subscriber.ping(true).await;
+    let [mut frozen, mut active] =
+        [Client::connect(websocket_url(address)).await, Client::connect(websocket_url(address)).await];
+    for (member, id) in [(&mut frozen, "frozen"), (&mut active, "active")] {
+        member.join("t", id, "1").await;
+        assert_eq!(watcher.receive().await, member_frame("t", id, "1"));
+    }
+    assert_eq!(frozen.receive().await, member_frame("t", "active", "1"));
+    frozen.ping(true).await;
+
+    // Reading is what makes the client library answer the bridge's pings, so the connection is alive all the time.
+    let staying = async {
+        loop {
+            active.send(r#"{"op":"ping","regular":true}"#).await;
+            sleep(quick).await;
+        }
+    };
+    let watching = async {
+        let (left, code) = tokio::join!(watcher.receive(), frozen.closed());
+        assert_eq!((left, code), (left_frame("t", "frozen"), Some(1011)));
+        // As long again, for the others.
+        sleep(6 * quick).await;
+        watcher.receive_nothing().await;
+    };
+    tokio::select! {
+        () = watching => {}
+        () = staying => {}
+    }
+    subscriber.settle().await;
 }
 
 #[tokio::test]

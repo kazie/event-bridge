@@ -1,13 +1,21 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BridgeClient, type ConnectionStatus } from '../src/index.ts'
-import { entered, settled, stubPage, TestBridge, TestNetwork, uniqueTopic } from './bridge.ts'
+import {
+  entered,
+  setClockForward,
+  settled,
+  stubPage,
+  TestBridge,
+  TestNetwork,
+  uniqueTopic,
+} from './bridge.ts'
 
 // What only a real connection does, or a real network to it. They need a bridge on this machine.
 describe.skipIf(process.env.BRIDGE_URL)('a connection', () => {
   let bridge: TestBridge
   let network: TestNetwork
   let client: BridgeClient
-  let page: EventTarget
+  let page: ReturnType<typeof stubPage>
 
   beforeAll(async () => {
     bridge = await TestBridge.create()
@@ -69,6 +77,50 @@ describe.skipIf(process.env.BRIDGE_URL)('a connection', () => {
     expect(statuses).toEqual(['connecting', 'open'])
   })
 
+  // As a laptop that sleeps with the page in view, which no event tells.
+  it.each([
+    ['visible', 14_000, 21_000],
+    ['hidden', 70_000, 76_000],
+  ] as const)('is checked when the page has slept: %s', async (visibility, short, long) => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const room = client.join(uniqueTopic(), { id: 'one' })
+    await entered(room)
+    await calm()
+    page.visibilityState = visibility
+    setClockForward(short)
+    expect(room.ready).toBe(true)
+
+    network.goSilent()
+    setClockForward(long)
+    expect(room.ready).toBe(false)
+    const readies: boolean[] = []
+    room.onChange(() => readies.push(room.ready))
+    await vi.waitFor(() => expect(readies).toEqual([false]), { interval: 0 })
+    vi.advanceTimersByTime(5_000)
+    expect(client.status).toBe('connecting')
+    await vi.waitFor(() => expect(room.ready).toBe(true), { timeout: 5000 })
+  })
+
+  it('is also checked when the last message to arrive is what wakes us', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const room = client.join(uniqueTopic(), { id: 'one' })
+    await entered(room)
+    await calm()
+    const woke = new Promise<void>((resolve) => {
+      room.onChange(() => {
+        // The answer to what we ask then is lost.
+        network.goSilent()
+        resolve()
+      })
+    })
+    setClockForward(60_000)
+    room.send('arrives')
+    await woke
+    vi.advanceTimersByTime(5_000)
+    expect(client.status).toBe('connecting')
+    await vi.waitFor(() => expect(room.ready).toBe(true), { timeout: 5000 })
+  })
+
   it('gets more time after each that has gone silent, until one works', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {})
     const goSilent = async (timeout: number) => {
@@ -103,6 +155,8 @@ describe.skipIf(process.env.BRIDGE_URL)('a connection', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     const statuses: ConnectionStatus[] = []
     const room = client.join(uniqueTopic(), { id: 'one' })
+    const onRefused = vi.fn()
+    room.onStateRefused(onRefused)
     await entered(room)
     room.setState('fits')
     await calm()
@@ -113,6 +167,8 @@ describe.skipIf(process.env.BRIDGE_URL)('a connection', () => {
     await calm()
     expect(statuses).toEqual(['connecting', 'open'])
     expect(room.state).toBe('fits')
+    expect(room.pending).toBe(false)
+    expect(onRefused).toHaveBeenCalledOnce()
     expect(warn.mock.calls).toEqual([[expect.stringContaining('(1009)')]])
   })
 })

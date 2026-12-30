@@ -40,6 +40,7 @@ Client → bridge:
 {"op": "publish",     "topic": "my-game/ABCDE", "data": {"any": "json"}, "state": true}
 {"op": "join",        "topic": "my-game/ABCDE", "id": "player-1", "info": {"any": "json"}}
 {"op": "ping"}
+{"op": "ping",        "regular": true}
 ```
 
 Bridge → client:
@@ -47,6 +48,7 @@ Bridge → client:
 ```json
 {"op": "message", "topic": "my-game/ABCDE", "seq": 42, "data": {"any": "json"}}
 {"op": "error",   "message": "Invalid topic"}
+{"op": "error",   "message": "Too much state", "topic": "my-game/ABCDE"}
 {"op": "room",    "topic": "my-game/ABCDE", "state": {"any": "json"}, "members": [{"id": "player-1", "info": {"any": "json"}}]}
 {"op": "member",  "topic": "my-game/ABCDE", "id": "player-2", "info": null}
 {"op": "left",    "topic": "my-game/ABCDE", "id": "player-2"}
@@ -67,6 +69,8 @@ Bridge → client:
 - **Errors:** a frame the bridge can't use is answered with an `error`, and the connection stays open: `Malformed
   message`, `Invalid topic`, or `Too many topics` for more than 100 subscriptions on one connection, or when 5,000 topics
   already have subscribers. Those below add `Invalid member` and `Too much state`.
+- **Answers:** an `error` or `pong` comes after everything that was waiting for the client when its frame was handled. So
+  after a `pong` it knows all that happened before.
 - **Slow clients:** a slow client never delays anyone else. One that falls more than 1024 messages behind on a topic,
   or needs more than 60 seconds to accept one, is disconnected with close code 1013 (try again later).
 - **Dead clients:** the bridge pings every connection every 15 seconds and drops it (1011) if no pong arrives within
@@ -92,12 +96,15 @@ added, so ignore those you don't know.
   (default `null`), or the answer is `Invalid member`.
 - **Leaving:** `unsubscribe` leaves at once. When a connection ends without that, its member stays for another 5 seconds,
   so that reloading a page goes unnoticed. A phone that vanishes is a dead client first, so it takes over a minute.
+- **Frozen pages:** browsers answer the bridge's own pings even for a page that they have frozen. So a client can promise
+  to go on sending pings, with `"regular": true` (see below). If a member then sends none for two minutes, its connection
+  is closed (1011). Every 15 seconds is a good pace: hidden pages may be held to one a minute.
 - **Same id:** connections with the same `id` are one member, who leaves with the last of them.
 - **Restarts:** the members are gone, until they join again. States outlive a restart if the bridge has a `--state-file`; a
   crash can lose the last second.
 - **Too much state:** all states up to 16 KiB together may take 64 MiB, and all larger ones another 64 MiB. Beyond that,
   the bridge forgets those of topics that nobody is in, and if that isn't enough, refuses the message: it isn't published
-  either.
+  either. This is the only error that names its `topic`.
 
 #### Time
 
@@ -118,7 +125,7 @@ curl localhost:8080/publish -d '{"op":"publish","topic":"my-game/ABCDE","data":{
 
 ### `GET /health`
 
-`{"status":"ok","version":"1.1.0","commit":"0123456789ab","connections":3,"topics":2,"states":1,"saving":true}`, where
+`{"status":"ok","version":"1.2.0","commit":"0123456789ab","connections":3,"topics":2,"states":1,"saving":true}`, where
 `topics` are those with a subscriber, `states` those with a state, and `saving` tells whether states are being saved:
 `false` without a `--state-file`, or if it can't be written.
 

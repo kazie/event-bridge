@@ -118,6 +118,12 @@ impl Client {
         assert_eq!(self.receive().await, r#"{"op":"error","message":"Malformed message"}"#);
     }
 
+    /// Asks for the time, and waits for the answer. `regular` promises to go on with that.
+    pub async fn ping(&mut self, regular: bool) {
+        self.send(format!(r#"{{"op":"ping","regular":{regular}}}"#)).await;
+        assert!(self.receive().await.starts_with(r#"{"op":"pong""#));
+    }
+
     /// The next text frame.
     pub async fn receive(&mut self) -> String {
         self.next_text().await.expect("the bridge closed the connection")

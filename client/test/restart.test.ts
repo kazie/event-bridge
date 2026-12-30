@@ -121,3 +121,77 @@ describe.skipIf(process.env.BRIDGE_URL).each<[string, Setup]>([
     expect(seen).toEqual([1, 3])
   })
 })
+
+it('MemoryHub has a client sleep, as BridgeClient notices it', async () => {
+  const hub = new MemoryHub()
+  const [client, other] = [hub.createClient(), hub.createClient()]
+  const room = client.join('t', { id: 'one' })
+  const others = other.join('t', { id: 'other' })
+  await settled(other)
+  others.leave()
+  await settled(other)
+  await settled(client)
+  const seen: unknown[] = []
+  room.onChange(() => seen.push([room.ready, room.state, room.members.length, room.gone.size]))
+  room.onMessage((data) => seen.push(data))
+  room.expect(['other'], 50)
+
+  hub.sleep(client)
+  hub.sleep(client)
+  // The wait is over, but they may be back, and are.
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  other.join('t', { id: 'other' })
+  other.publish('t', 'missed')
+  room.setState('ours')
+  await settled(other)
+  expect(seen).toEqual([[false, null, 1, 0]])
+  hub.wake(client)
+  hub.wake(client)
+  expect(room.pending).toBe(true)
+  await settled(client)
+  expect(seen.slice(1)).toEqual([
+    [false, null, 2, 0],
+    'missed',
+    [true, null, 2, 0],
+    [true, 'ours', 2, 0],
+  ])
+
+  hub.sleep(client)
+  hub.stop()
+  hub.start()
+  await settled(client)
+  expect(room.ready).toBe(true)
+  client.close()
+  expect(() => hub.sleep(client)).toThrow('no client of this hub')
+  other.close()
+})
+
+it('MemoryHub refuses states while it is full, as the bridge does', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const hub = new MemoryHub()
+  const client = hub.createClient()
+  const room = client.join('t', { id: 'one' })
+  const other = client.join('other', { id: 'one' })
+  await entered(other)
+  room.setState(1)
+  await settled(client)
+  const onRefused = vi.fn()
+  room.onStateRefused(onRefused)
+  // Its own is accepted, so it has nothing to do with it.
+  other.onStateRefused(() => expect.unreachable())
+  other.setState(1)
+  hub.isFull = true
+  room.setState(2)
+  await settled(client)
+  expect([room.state, room.pending]).toEqual([1, false])
+  expect(onRefused).toHaveBeenCalledOnce()
+  expect(warn.mock.calls).toEqual([['[event-bridge] Too much state']])
+  room.setState(null)
+  hub.isFull = false
+  room.setState(3)
+  await settled(client)
+  expect(room.state).toBe(3)
+  expect(onRefused).toHaveBeenCalledOnce()
+  client.close()
+  warn.mockRestore()
+})

@@ -113,11 +113,16 @@ async function freePort(): Promise<number> {
 }
 
 /** Node has no page, so this stands in for one until `vi.unstubAllGlobals()`. */
-export function stubPage(visibilityState: 'visible' | 'hidden') {
+export function stubPage(visibilityState: DocumentVisibilityState) {
   const page = Object.assign(new EventTarget(), { visibilityState })
   vi.stubGlobal('window', page)
   vi.stubGlobal('document', page)
   return page
+}
+
+/** As after sleep: the clock is `ms` ahead of the real one, and nothing else ran. Until `vi.restoreAllMocks()`. */
+export function setClockForward(ms: number): void {
+  vi.spyOn(Date, 'now').mockReturnValue(performance.timeOrigin + performance.now() + ms)
 }
 
 /** A topic that no other test, and no earlier run, has used: a bridge counts for as long as it runs. */

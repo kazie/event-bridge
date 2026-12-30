@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::future::pending;
+use std::future::{pending, ready};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -14,7 +14,7 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::{StreamExt, StreamMap};
 
 use crate::App;
-use crate::broker::Delivery;
+use crate::broker::{BACKLOG, Delivery};
 use crate::protocol::{self, ClientFrame, FrameError, Member, ServerFrame, Topic};
 
 /// How long a connection may take to close in order before it is cut.
@@ -32,6 +32,8 @@ enum Ended {
     TooSlow,
     #[error("no answer to pings")]
     NoPong,
+    #[error("the page has stopped sending pings")]
+    Frozen,
     #[error("message too large")]
     TooLarge,
     /// The client closed it, vanished or broke the WebSocket protocol: there is nobody left to tell why.
@@ -44,7 +46,7 @@ impl Ended {
         match self {
             Self::Shutdown => Some(close_code::AWAY),
             Self::TooSlow => Some(close_code::AGAIN),
-            Self::NoPong => Some(close_code::ERROR),
+            Self::NoPong | Self::Frozen => Some(close_code::ERROR),
             Self::TooLarge => Some(close_code::SIZE),
             Self::Gone => None,
         }
@@ -61,9 +63,16 @@ struct Subscriptions<'a> {
     /// With whether we have passed on how the room was. What is still waiting before that is for those who were members
     /// then.
     joined: HashMap<Topic, bool>,
+    /// When the client last sent one of the `ping`s that it has promised to go on with, if it has.
+    last_ping: Option<Instant>,
 }
 
-impl Subscriptions<'_> {
+impl<'a> Subscriptions<'a> {
+    /// For the connection whose task this is called in.
+    fn new(app: &'a App) -> Self {
+        Self { app, connection: task::id(), streams: StreamMap::new(), joined: HashMap::new(), last_ping: None }
+    }
+
     fn subscribe(&mut self, topic: Topic) -> Result<(), FrameError> {
         if self.is_new(&topic)? {
             let receiver = self.app.broker.subscribe(&topic)?;
@@ -89,10 +98,27 @@ impl Subscriptions<'_> {
         }
     }
 
+    /// Whether a member's page no longer runs, although its connection is alive: browsers answer our pings even for a page
+    /// that they have frozen. Those who only subscribe are in nobody's way, and find their messages when they are back.
+    fn is_frozen(&self) -> bool {
+        let is_silent = self.last_ping.is_some_and(|at| at.elapsed() > self.app.config.page_timeout);
+        is_silent && !self.joined.is_empty()
+    }
+
     /// Whether the topic needs a receiver. A second one in place of the first would lose what the first still holds.
     fn is_new(&self, topic: &Topic) -> Result<bool, FrameError> {
         let is_new = !self.streams.contains_key(topic);
         if is_new && self.streams.len() >= MAX_TOPICS { Err(FrameError::TooManyTopics) } else { Ok(is_new) }
+    }
+
+    /// The next frame, if one is waiting already.
+    async fn next_waiting(&mut self) -> Option<Result<Utf8Bytes, BroadcastStreamRecvError>> {
+        // Without tokio's budget, which would have it look empty when that is used up.
+        tokio::select! {
+            biased;
+            frame = task::unconstrained(self.next()) => frame,
+            () = ready(()) => None,
+        }
     }
 
     /// The next frame that is for this connection. `None` without subscriptions.
@@ -128,8 +154,7 @@ impl Drop for Subscriptions<'_> {
 }
 
 pub async fn run(socket: WebSocket, app: App) {
-    let mut subscriptions =
-        Subscriptions { app: &app, connection: task::id(), streams: StreamMap::new(), joined: HashMap::new() };
+    let mut subscriptions = Subscriptions::new(&app);
     app.connections.track_future(serve(socket, &app, &mut subscriptions)).await;
     // Someone who only reloads the page is back before the others are told, and keeps their place in the list.
     if !subscriptions.joined.is_empty() {
@@ -173,10 +198,16 @@ async fn relay(socket: &mut WebSocket, app: &App, subscriptions: &mut Subscripti
     tokio::pin!(no_pong, stop);
 
     loop {
+        let mut is_answer = false;
         let outgoing = tokio::select! {
             () = &mut stop => return Ended::Shutdown,
             () = &mut no_pong => return Ended::NoPong,
-            _ = ping.tick() => Message::Ping(Bytes::new()),
+            _ = ping.tick() => {
+                if subscriptions.is_frozen() {
+                    return Ended::Frozen;
+                }
+                Message::Ping(Bytes::new())
+            }
             Some(frame) = subscriptions.next() => match frame {
                 Ok(text) => Message::Text(text),
                 Err(BroadcastStreamRecvError::Lagged(_)) => return Ended::TooSlow,
@@ -184,8 +215,14 @@ async fn relay(socket: &mut WebSocket, app: &App, subscriptions: &mut Subscripti
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Text(text))) => match apply(&text, app, subscriptions) {
                     Ok(None) => continue,
-                    Ok(Some(answer)) => Message::Text(answer.encode().into()),
-                    Err(error) => Message::Text(ServerFrame::from(error).encode().into()),
+                    Ok(Some(answer)) => {
+                        is_answer = true;
+                        Message::Text(answer.encode().into())
+                    }
+                    Err(error) => {
+                        is_answer = true;
+                        Message::Text(ServerFrame::from(error).encode().into())
+                    }
                 },
                 Some(Ok(Message::Pong(_))) => {
                     no_pong.as_mut().reset(Instant::now() + period + patience);
@@ -198,15 +235,43 @@ async fn relay(socket: &mut WebSocket, app: &App, subscriptions: &mut Subscripti
             },
         };
         let started = Instant::now();
-        match timeout(patience, socket.send(outgoing)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return Ended::Gone,
-            Err(_) => return Ended::TooSlow,
+        if is_answer && let Err(ended) = send_waiting(socket, app, subscriptions).await {
+            return ended;
         }
-        // Pongs weren't read meanwhile, so the time a slow client took doesn't count.
-        let deadline = no_pong.deadline() + started.elapsed();
+        if let Err(ended) = send(socket, outgoing, patience).await {
+            return ended;
+        }
+        // Nothing was read meanwhile, so the time a slow client took doesn't count.
+        let taken = started.elapsed();
+        let deadline = no_pong.deadline() + taken;
         no_pong.as_mut().reset(deadline);
+        if let Some(last_ping) = &mut subscriptions.last_ping {
+            *last_ping += taken;
+        }
     }
+}
+
+async fn send(socket: &mut WebSocket, message: Message, patience: Duration) -> Result<(), Ended> {
+    match timeout(patience, socket.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(Ended::Gone),
+        Err(_) => Err(Ended::TooSlow),
+    }
+}
+
+/// Sends what is waiting for the client before it gets an answer. So a `pong` tells it that it knows everything up to its
+/// `ping`, and an `error` comes after the messages that it published before the refused one.
+async fn send_waiting(socket: &mut WebSocket, app: &App, subscriptions: &mut Subscriptions<'_>) -> Result<(), Ended> {
+    // No more than can have been waiting, or others who publish all the time could hold up the answer for good.
+    for _ in 0..BACKLOG * subscriptions.streams.len() {
+        let Some(frame) = subscriptions.next_waiting().await else { break };
+        let text = frame.map_err(|BroadcastStreamRecvError::Lagged(_)| Ended::TooSlow)?;
+        send(socket, Message::Text(text), app.config.response_timeout).await?;
+        if app.stop.is_cancelled() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Does what a client's frame asks for. The answer to it, if it has one of its own.
@@ -218,7 +283,12 @@ fn apply(text: &str, app: &App, subscriptions: &mut Subscriptions) -> Result<Opt
         ClientFrame::Publish(message) => {
             app.broker.publish(&message, Some(subscriptions.connection))?;
         }
-        ClientFrame::Ping => return Ok(Some(ServerFrame::Pong { time: app.clock.now() })),
+        ClientFrame::Ping { regular } => {
+            if regular {
+                subscriptions.last_ping = Some(Instant::now());
+            }
+            return Ok(Some(ServerFrame::Pong { time: app.clock.now() }));
+        }
     }
     Ok(None)
 }
@@ -243,8 +313,7 @@ mod tests {
         let play = async move {
             let app = App::new(Config::default());
             let other = tokio::spawn(pending::<()>()).id();
-            let mut subscriptions =
-                Subscriptions { app: &app, connection: task::id(), streams: StreamMap::new(), joined: HashMap::new() };
+            let mut subscriptions = Subscriptions::new(&app);
             subscriptions.subscribe(topic()).unwrap();
             app.broker.join(&topic(), &member("bob"), other).unwrap();
             app.broker.leave(&topic(), other);

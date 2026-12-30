@@ -5,10 +5,16 @@ import type { ServerFrame } from './protocol.ts'
 
 export type * from './types.ts'
 
-/** How often to ask the bridge for a sign of life, and for the time. */
+/** How often to ask the bridge for a sign of life, and for the time. The bridge also takes it as one of ours. */
 const PING_PERIOD = 15_000
 
-/** How long to wait for that sign before giving up on the connection. */
+/** Not having run for this long means that the page or the device slept. */
+const SLEEP = 20_000
+
+/** The same for a hidden page, whose timers browsers run as rarely as once a minute. */
+const HIDDEN_SLEEP = 75_000
+
+/** How long to wait for the answer to a ping before giving up on the connection. */
 const ANSWER_TIMEOUT = 20_000
 
 /** The most it can become. */
@@ -37,6 +43,13 @@ export class BridgeClient extends BaseClient {
    * the next.
    */
   private answerTimeout = ANSWER_TIMEOUT
+  /** When we last ran, as far as we have noted it. */
+  private ranAt = 0
+  /**
+   * Since we slept, until the bridge has answered a ping from after that: how many answers to earlier ones may still
+   * come first. Counted, because the device's clock may be set just then.
+   */
+  private staleAnswers?: number
   private readonly closing = new AbortController()
 
   constructor(private readonly url: string) {
@@ -72,10 +85,12 @@ export class BridgeClient extends BaseClient {
       maxEnqueuedMessages: 0,
     })
     socket.onopen = () => {
+      this.staleAnswers = undefined
+      this.ranAt = deviceTime()
       this.pingsToGo = FIRST_PINGS
       // Before the rooms are joined: their timers need the clock.
       this.ping()
-      this.pingTimer = setInterval(() => this.ping(), PING_PERIOD)
+      this.pingTimer = setInterval(() => this.noticeSleep() || this.ping(), PING_PERIOD)
       this.connected()
     }
     socket.onclose = ({ code, reason }) => {
@@ -86,11 +101,14 @@ export class BridgeClient extends BaseClient {
       this.disconnected()
     }
     socket.onmessage = (event) => {
+      this.noticeSleep()
       // Whatever it is, the connection is alive.
       this.stopWaiting()
       const frame: ServerFrame = JSON.parse(event.data)
       if (frame.op === 'pong') this.answered(frame.time)
       else this.receive(frame)
+      // Or it was: this may be from before we slept.
+      if (this.staleAnswers !== undefined) this.waitForAnswer(WAKE_UP_TIMEOUT)
     }
     return socket
   }
@@ -113,17 +131,50 @@ export class BridgeClient extends BaseClient {
   private readonly wakeUp = () => {
     if (document.visibilityState === 'hidden') return
     if (this.socket.readyState === WebSocket.CLOSED) this.reconnect()
-    // It may have died in our sleep, which nobody tells us.
-    else {
-      this.stopWaiting()
-      this.ping(WAKE_UP_TIMEOUT)
+    // However short it was, the connection may have died.
+    else if (!this.noticeSleep()) this.askAfterWaking()
+  }
+
+  /**
+   * After sleep, others may have come and gone, and the connection may be dead, which nobody tells us. So we aren't awake
+   * until the bridge has answered. Asked whenever a room's `ready` is, which may be the first thing to run.
+   */
+  protected isAwake(): boolean {
+    const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden'
+    const now = deviceTime()
+    if (now - this.ranAt > (isHidden ? HIDDEN_SLEEP : SLEEP)) {
+      this.ranAt = now
+      this.staleAnswers = this.pings.length
+      // Later, because it calls the game's listeners.
+      queueMicrotask(() => {
+        if (this.staleAnswers === undefined) return
+        this.askAfterWaking()
+        this.asleep()
+      })
     }
+    return this.staleAnswers === undefined
+  }
+
+  /** To be called whenever we get to run. */
+  private noticeSleep(): boolean {
+    const isAwake = this.isAwake()
+    this.ranAt = deviceTime()
+    return !isAwake
+  }
+
+  private askAfterWaking(): void {
+    this.stopWaiting()
+    this.ping(WAKE_UP_TIMEOUT)
   }
 
   private ping(timeout = this.answerTimeout): void {
-    if (!this.transmit('{"op":"ping"}')) return
+    if (!this.transmit('{"op":"ping","regular":true}')) return
     this.pings.push(deviceTime())
     this.pingsToGo--
+    this.waitForAnswer(timeout)
+  }
+
+  private waitForAnswer(timeout: number): void {
     this.answerTimer ??= setTimeout(() => {
       this.warn('the connection has gone silent, trying a new one')
       this.answerTimeout = Math.min(this.answerTimeout * 2, MAX_ANSWER_TIMEOUT)
@@ -137,12 +188,16 @@ export class BridgeClient extends BaseClient {
     if (this.pingsToGo > 0) this.ping()
     // By the time of a regular ping, what was sent first has come through.
     else if (this.pingsToGo < 0) this.answerTimeout = ANSWER_TIMEOUT
+    if (this.staleAnswers === undefined || this.staleAnswers-- > 0) return
+    this.staleAnswers = undefined
+    this.awake()
   }
 
   private stopPinging(): void {
     clearInterval(this.pingTimer)
     this.stopWaiting()
     this.pings = []
+    this.staleAnswers = undefined
   }
 
   private stopWaiting(): void {

@@ -470,6 +470,32 @@ async fn answers_a_ping_with_its_clock() {
 }
 
 #[tokio::test]
+async fn answers_after_everything_that_was_waiting() {
+    let bridge = Bridge::get().await;
+    let topics = ["one", "two", "three"].map(unique_topic);
+    let mut client = bridge.client().await;
+    let mut other = bridge.client().await;
+    for topic in &topics {
+        client.subscribe(topic).await;
+    }
+    for frame in [r#"{"op":"ping"}"#, "?"] {
+        // Not read meanwhile, so that some of it is still waiting in the bridge.
+        let data = format!(r#""{}""#, "x".repeat(16 * 1024));
+        for _ in 0..200 {
+            for topic in &topics {
+                other.publish(topic, &data).await;
+            }
+        }
+        other.settle().await;
+        client.send(frame).await;
+        for _ in 0..600 {
+            assert!(client.receive().await.starts_with(r#"{"op":"message""#));
+        }
+        assert!(!client.receive().await.starts_with(r#"{"op":"message""#));
+    }
+}
+
+#[tokio::test]
 async fn sets_the_state_over_http() {
     let bridge = Bridge::get().await;
     let topic = unique_topic("http state");

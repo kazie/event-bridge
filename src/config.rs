@@ -30,6 +30,10 @@ pub struct Config {
     /// ping waits behind whatever a slow client hasn't received yet. Not a setting: tests shorten it.
     #[arg(skip = Self::default().response_timeout)]
     pub response_timeout: Duration,
+    /// How long a member who has promised regular `ping`s may go without one, before it is dropped. Browsers run the timers
+    /// of a hidden page as rarely as once a minute. Not a setting: tests shorten it.
+    #[arg(skip = Self::default().page_timeout)]
+    pub page_timeout: Duration,
     /// How long someone whose connection ended stays a member of their rooms: enough to reload a page. Not a setting:
     /// tests shorten it.
     #[arg(skip = Self::default().rejoin_time)]
@@ -46,6 +50,7 @@ impl Default for Config {
             commit: "unknown".to_owned(),
             ping_period: Duration::from_secs(15),
             response_timeout: Duration::from_mins(1),
+            page_timeout: Duration::from_mins(2),
             rejoin_time: Duration::from_secs(5),
         }
     }

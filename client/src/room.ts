@@ -1,3 +1,4 @@
+import { Absence } from './absence.ts'
 import { Callbacks } from './callbacks.ts'
 import { type ClientFrame, isName, MAX_INFO_BYTES, type TopicFrame } from './protocol.ts'
 import type { Member, MessageHandler, PublishOptions, Room } from './types.ts'
@@ -6,6 +7,7 @@ import type { Member, MessageHandler, PublishOptions, Room } from './types.ts'
 export interface RoomClient {
   send(frame: ClientFrame): boolean
   publish(topic: string, data: unknown, options?: PublishOptions): boolean
+  isAwake(): boolean
   forget(): void
 }
 
@@ -24,15 +26,23 @@ export function toMember(id: string, info: unknown): Member {
   return { id, info: JSON.parse(json) }
 }
 
+const NOBODY: ReadonlySet<string> = new Set()
+
 const same = (one: unknown, other: unknown) => JSON.stringify(one) === JSON.stringify(other)
 
 export class ClientRoom implements Room {
-  ready = false
   state: unknown = null
   members: readonly Member[] = []
+  /** The bridge has told us how the room is, on this connection. */
+  private hasEntered = false
   private hasLeft = false
   private readonly messageHandlers = new Callbacks<[data: unknown, seq: number]>()
   private readonly changeListeners = new Callbacks<[]>()
+  private readonly refusedListeners = new Callbacks<[]>()
+  private readonly absence = new Absence(
+    () => this.ready,
+    () => this.changed(),
+  )
   /** The state the bridge last told us, as JSON: `state` itself may be changed by those who read it. */
   private confirmed = 'null'
   /** The states we have sent that haven't come back yet, as JSON. */
@@ -48,6 +58,19 @@ export class ClientRoom implements Room {
     this.join()
   }
 
+  /** Asked for whenever it is read: a game's timers may run before anything else has noticed that we slept. */
+  get ready(): boolean {
+    return this.hasEntered && this.client.isAwake()
+  }
+
+  get pending(): boolean {
+    return this.waiting !== undefined || this.sent.length > 0
+  }
+
+  get gone(): ReadonlySet<string> {
+    return this.ready ? this.absence.gone : NOBODY
+  }
+
   /** Needs no queue: while disconnected this does nothing, and the client calls it again once it is back. */
   join(): void {
     if (!this.hasLeft) this.client.send({ op: 'join', topic: this.topic, ...this.me })
@@ -56,7 +79,8 @@ export class ClientRoom implements Room {
   leave(): void {
     if (this.hasLeft) return
     this.hasLeft = true
-    this.ready = false
+    this.hasEntered = false
+    this.absence.update([])
     this.client.send({ op: 'unsubscribe', topic: this.topic })
     this.client.forget()
   }
@@ -71,6 +95,13 @@ export class ClientRoom implements Room {
   private sendState(data: unknown): void {
     this.sent.push(JSON.stringify(data))
     this.client.send({ op: 'publish', topic: this.topic, data, state: true })
+  }
+
+  /** Sends the newest state set while not ready, unless the room has that one. */
+  private catchUp(): void {
+    const newest = this.waiting
+    this.waiting = undefined
+    if (newest !== undefined && newest !== this.confirmed) this.sendState(JSON.parse(newest))
   }
 
   setInfo(info: unknown): void {
@@ -92,10 +123,31 @@ export class ClientRoom implements Room {
     return () => void remove()
   }
 
+  onStateRefused(listener: () => void): () => void {
+    const remove = this.refusedListeners.add(listener)
+    return () => void remove()
+  }
+
+  expect(ids: Iterable<string>, patience: number): void {
+    this.absence.expect(ids, patience)
+    this.absence.update(this.members)
+  }
+
   /** The connection is lost: what we know may be old by now. */
   disconnected(): void {
-    if (!this.ready) return
-    this.ready = false
+    if (!this.hasEntered) return
+    this.hasEntered = false
+    this.changed()
+  }
+
+  /** We aren't `ready` until `awake`, but hear what happened meanwhile. */
+  asleep(): void {
+    if (this.hasEntered) this.changed()
+  }
+
+  awake(): void {
+    if (!this.hasEntered) return
+    this.catchUp()
     this.changed()
   }
 
@@ -104,13 +156,20 @@ export class ClientRoom implements Room {
    * any could replace what others have set by then.
    */
   giveUpSent(): void {
+    if (this.sent.length === 0) return
     this.sent = []
+    this.refusedListeners.call([], () => this.hasLeft)
+  }
+
+  /** The bridge has refused the first of them: those before it have come back already. */
+  giveUpFirst(): void {
+    if (this.sent.shift() !== undefined) this.refusedListeners.call([], () => this.hasLeft)
   }
 
   receive(frame: TopicFrame): void {
     if (frame.op === 'room') return this.enter(frame.state, frame.members)
     // From before we left and joined again.
-    if (!this.ready) return
+    if (!this.hasEntered) return
     if (frame.op === 'message') {
       if (!frame.state) {
         return this.messageHandlers.call([frame.data, frame.seq], () => this.hasLeft)
@@ -118,7 +177,10 @@ export class ClientRoom implements Room {
       this.state = frame.data
       this.confirmed = JSON.stringify(frame.data)
       // Ours have arrived up to this one, if it is one of them.
-      this.sent.splice(0, this.sent.indexOf(this.confirmed) + 1)
+      const arrived = this.sent.indexOf(this.confirmed) + 1
+      this.sent.splice(0, arrived)
+      // Set in place of a state that is no longer there.
+      if (arrived === 0) this.waiting = undefined
     } else if (frame.op === 'member') {
       const { id, info } = frame
       const known = this.members.find((member) => member.id === id)
@@ -135,24 +197,25 @@ export class ClientRoom implements Room {
   /** How things are, the first time or after a lost connection. */
   private enter(state: unknown, members: Member[]): void {
     const json = JSON.stringify(state)
-    // If we were ready, the first was the answer to a join from before we left and joined again. Then what we have sent
-    // since is still on its way.
-    if (!this.ready) {
-      const newest = this.waiting ?? this.sent.at(-1)
-      // Some of what we sent may have arrived before the connection was lost.
-      const onlyOurs = json === this.confirmed || this.sent.includes(json)
-      this.sent = []
-      this.waiting = undefined
-      if (onlyOurs && newest !== undefined && newest !== json) this.sendState(JSON.parse(newest))
-    }
+    // Some of what we sent may have arrived before the connection was lost.
+    const onlyOurs = json === this.confirmed || this.sent.includes(json)
     this.state = state
     this.confirmed = json
     this.members = members
-    this.ready = true
+    // If we had, the first was the answer to a join from before we left and joined again. Then what we have sent since is
+    // still on its way.
+    if (!this.hasEntered) {
+      this.hasEntered = true
+      this.waiting = onlyOurs ? (this.waiting ?? this.sent.at(-1)) : undefined
+      this.sent = []
+      // This may be how things were before we slept. Then `awake` does it.
+      if (this.ready) this.catchUp()
+    }
     this.changed()
   }
 
   private changed(): void {
+    this.absence.update(this.members)
     const { ready } = this
     this.changeListeners.call([], () => this.hasLeft || this.ready !== ready)
   }

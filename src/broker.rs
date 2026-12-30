@@ -14,7 +14,7 @@ use crate::protocol::{FrameError, Member, Publish, ServerFrame, Topic};
 use crate::states::{Change, State, States};
 
 /// How many messages a subscriber may fall behind before its receiver reports that it lagged.
-const BACKLOG: usize = 1024;
+pub const BACKLOG: usize = 1024;
 
 /// How many topics can have subscribers at the same time. Their channels take up to some 350 MB, used or not, so without
 /// a limit anyone could fill the memory by subscribing to made-up topics. Beyond it, the games being played go on, but new
@@ -588,7 +588,7 @@ mod tests {
         set_state(&broker, "d", &large).unwrap();
         let _receiver = broker.subscribe(&topic("d")).unwrap();
         // Refused as a whole: it isn't numbered either.
-        assert_eq!(set_state(&broker, "f", &large), Err(FrameError::TooMuchState));
+        assert_eq!(set_state(&broker, "f", &large), Err(FrameError::TooMuchState(topic("f"))));
         assert_eq!(publish(&broker, "f", "1"), 1);
         assert!(broker.lock().states.get(&topic("in use")).is_some());
         // Small ones aren't affected.
